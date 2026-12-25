@@ -1,0 +1,802 @@
+/* Cove unified design system — tokens and components faithfully adapted from staging-reference/style.css.
+   Scoped to .cove-shell and .cove-side-scope so upstream Open WebUI styles remain untouched. */
+
+.cove-shell,
+.cove-side-scope {
+	color-scheme: light;
+	--bg: #f5f6fb;
+	--surface: #ffffff;
+	--surface-2: #eef0f8;
+	--line: #d9ddea;
+	--text: #14182b;
+	--muted: #5b6480;
+	--accent: #3d4bd8;
+	--accent-ink: #ffffff;
+	--accent-soft: #e6e9ff;
+	--ok: #0e7a5f;
+	--ok-soft: #dff5ee;
+	--warn: #9a5b00;
+	--warn-soft: #fff1d6;
+	--crit: #b42318;
+	--crit-soft: #ffe4e0;
+	--info: #1f5f99;
+	--info-soft: #e2f0ff;
+	--focus: #1f6feb;
+	--radius: 14px;
+	--radius-sm: 9px;
+	--shadow: 0 1px 2px rgba(20, 24, 43, 0.06), 0 8px 24px rgba(20, 24, 43, 0.06);
+	--font: Inter, 'Segoe UI', system-ui, -apple-system, sans-serif;
+	--mono: 'JetBrains Mono', Consolas, ui-monospace, monospace;
+	--side: 244px;
+	--space-1: 4px;
+	--space-2: 8px;
+	--space-3: 12px;
+	--space-4: 16px;
+	--space-5: 24px;
+	--space-6: 32px;
+}
+
+html.dark .cove-shell,
+html.dark .cove-side-scope,
+.cove-shell[data-theme='dark'],
+.cove-side-scope[data-theme='dark'] {
+	color-scheme: dark;
+	--bg: #0e1120;
+	--surface: #171c30;
+	--surface-2: #1f2540;
+	--line: #2e3656;
+	--text: #eef1ff;
+	--muted: #a4adca;
+	--accent: #9aa8ff;
+	--accent-ink: #0e1120;
+	--accent-soft: #232a52;
+	--ok: #6ee7c0;
+	--ok-soft: #143a33;
+	--warn: #f5c26b;
+	--warn-soft: #3d2f12;
+	--crit: #ff9b8f;
+	--crit-soft: #46201c;
+	--info: #8fc6ff;
+	--info-soft: #162f47;
+	--focus: #9cc2ff;
+	--shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+
+.cove-shell {
+	flex: 1 1 auto;
+	background: var(--bg);
+	color: var(--text);
+	font: 14px/1.55 var(--font);
+	min-height: 100dvh;
+	width: 100%;
+	max-width: 100%;
+	display: flex;
+	flex-direction: column;
+	position: relative;
+}
+.cove-shell *,
+.cove-shell *::before,
+.cove-shell *::after,
+.cove-side-scope * {
+	box-sizing: border-box;
+}
+.cove-shell h1,
+.cove-shell h2,
+.cove-shell h3,
+.cove-shell p {
+	margin: 0;
+}
+.cove-shell button,
+.cove-shell input,
+.cove-shell textarea,
+.cove-shell select,
+.cove-side-scope button {
+	font: inherit;
+	color: inherit;
+}
+.cove-shell button {
+	cursor: pointer;
+}
+.cove-shell button:disabled {
+	cursor: not-allowed;
+}
+.cove-shell svg,
+.cove-side-scope svg.cove-icon {
+	width: 18px;
+	height: 18px;
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 1.8;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+	flex: none;
+}
+.cove-sprite {
+	position: absolute;
+	width: 0;
+	height: 0;
+	overflow: hidden;
+}
+.cove-shell .sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip: rect(0 0 0 0);
+	white-space: nowrap;
+}
+.cove-shell .cove-skip {
+	position: absolute;
+	left: -999px;
+	top: 8px;
+	z-index: 30;
+	background: var(--accent);
+	color: var(--accent-ink);
+	padding: 8px 14px;
+	border-radius: var(--radius-sm);
+	text-decoration: none;
+}
+.cove-shell .cove-skip:focus {
+	left: 8px;
+}
+.cove-shell :focus-visible,
+.cove-side-scope :focus-visible {
+	outline: 3px solid var(--focus);
+	outline-offset: 2px;
+}
+
+/* Topbar & chips */
+.cove-shell .cove-topbar {
+	display: flex;
+	align-items: center;
+	gap: var(--space-3);
+	padding: var(--space-4) var(--space-5);
+	border-bottom: 1px solid var(--line);
+	background: color-mix(in srgb, var(--surface) 82%, transparent);
+	position: sticky;
+	top: 0;
+	z-index: 5;
+	backdrop-filter: blur(8px);
+}
+.cove-shell .cove-page-head {
+	min-width: 0;
+}
+.cove-shell .cove-page-head h1 {
+	font-size: 18px;
+	letter-spacing: -0.01em;
+}
+.cove-shell .cove-page-head p {
+	color: var(--muted);
+	font-size: 12px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.cove-shell .cove-top-meta {
+	margin-left: auto;
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	flex-wrap: wrap;
+	justify-content: flex-end;
+}
+.cove-shell .chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 5px 10px;
+	border-radius: 999px;
+	border: 1px solid var(--line);
+	background: var(--surface);
+	font-size: 12px;
+	white-space: nowrap;
+}
+.cove-shell .chip.muted {
+	color: var(--muted);
+}
+.cove-shell .dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	display: inline-block;
+	background: var(--muted);
+}
+.cove-shell .dot.ok {
+	background: var(--ok);
+}
+.cove-shell .dot.warn {
+	background: var(--warn);
+}
+.cove-shell .dot.crit {
+	background: var(--crit);
+}
+.cove-shell .dot.info {
+	background: var(--info);
+}
+.cove-shell .icon-btn {
+	border: 1px solid var(--line);
+	background: var(--surface);
+	border-radius: var(--radius-sm);
+	padding: 7px;
+	display: inline-grid;
+	place-items: center;
+}
+.cove-shell .cove-main {
+	padding: var(--space-5);
+	display: grid;
+	gap: var(--space-4);
+	align-content: start;
+	max-width: 1180px;
+	width: 100%;
+	outline: none;
+}
+.cove-shell .cove-foot-note {
+	margin-top: auto;
+	padding: var(--space-4) var(--space-5) var(--space-5);
+	color: var(--muted);
+	font-size: 12px;
+}
+
+/* Layout & cards */
+.cove-shell .grid {
+	display: grid;
+	gap: var(--space-4);
+}
+.cove-shell .cols-2 {
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.cove-shell .cols-3 {
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.cove-shell .cols-4 {
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.cove-shell .card {
+	background: var(--surface);
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	padding: var(--space-4);
+	box-shadow: var(--shadow);
+	display: grid;
+	gap: var(--space-3);
+	align-content: start;
+	min-width: 0;
+}
+.cove-shell .card h2 {
+	font-size: 14px;
+	letter-spacing: -0.01em;
+}
+.cove-shell .card h3 {
+	font-size: 13px;
+}
+.cove-shell .card-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-2);
+	flex-wrap: wrap;
+}
+.cove-shell .muted {
+	color: var(--muted);
+}
+.cove-shell .mono {
+	font-family: var(--mono);
+	font-size: 12px;
+}
+.cove-shell .big {
+	font-size: 24px;
+	font-weight: 700;
+	letter-spacing: -0.02em;
+}
+.cove-shell .row {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	flex-wrap: wrap;
+}
+.cove-shell .spread {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-2);
+	flex-wrap: wrap;
+}
+.cove-shell .stack {
+	display: grid;
+	gap: var(--space-2);
+}
+.cove-shell label.muted {
+	font-size: 12px;
+}
+
+/* Badges & buttons */
+.cove-shell .badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 11px;
+	font-weight: 600;
+	background: var(--surface-2);
+	color: var(--muted);
+	white-space: nowrap;
+}
+.cove-shell .badge.ok {
+	background: var(--ok-soft);
+	color: var(--ok);
+}
+.cove-shell .badge.warn {
+	background: var(--warn-soft);
+	color: var(--warn);
+}
+.cove-shell .badge.crit {
+	background: var(--crit-soft);
+	color: var(--crit);
+}
+.cove-shell .badge.info {
+	background: var(--info-soft);
+	color: var(--info);
+}
+.cove-shell .badge.accent {
+	background: var(--accent-soft);
+	color: var(--accent);
+}
+.cove-shell .btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	border: 1px solid transparent;
+	border-radius: var(--radius-sm);
+	padding: 8px 12px;
+	background: var(--accent);
+	color: var(--accent-ink);
+	font-weight: 600;
+	text-decoration: none;
+	line-height: 1.3;
+}
+.cove-shell .btn.quiet {
+	background: var(--surface-2);
+	color: var(--text);
+	border-color: var(--line);
+	font-weight: 500;
+}
+.cove-shell .btn.danger {
+	background: var(--crit-soft);
+	color: var(--crit);
+	border-color: color-mix(in srgb, var(--crit) 30%, transparent);
+}
+.cove-shell .btn:disabled {
+	opacity: 0.55;
+}
+
+/* Meters, lists, steps, callouts */
+.cove-shell .bar {
+	width: 100%;
+	height: 8px;
+	appearance: none;
+	border: 0;
+	border-radius: 999px;
+	overflow: hidden;
+	background: var(--surface-2);
+	display: block;
+}
+.cove-shell .bar::-webkit-progress-bar {
+	background: var(--surface-2);
+	border-radius: 999px;
+}
+.cove-shell .bar::-webkit-progress-value {
+	background: var(--ok);
+	border-radius: 999px;
+}
+.cove-shell .bar::-moz-progress-bar {
+	background: var(--ok);
+	border-radius: 999px;
+}
+.cove-shell .bar.warn::-webkit-progress-value {
+	background: var(--warn);
+}
+.cove-shell .bar.warn::-moz-progress-bar {
+	background: var(--warn);
+}
+.cove-shell .bar.crit::-webkit-progress-value {
+	background: var(--crit);
+}
+.cove-shell .bar.crit::-moz-progress-bar {
+	background: var(--crit);
+}
+.cove-shell .bar.info::-webkit-progress-value {
+	background: var(--info);
+}
+.cove-shell .bar.info::-moz-progress-bar {
+	background: var(--info);
+}
+.cove-shell .list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: grid;
+}
+.cove-shell .list li {
+	display: flex;
+	gap: var(--space-2);
+	align-items: center;
+	justify-content: space-between;
+	padding: 8px 0;
+	border-top: 1px solid var(--line);
+}
+.cove-shell .list li:first-child {
+	border-top: 0;
+}
+.cove-shell .steps {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: grid;
+	gap: 6px;
+}
+.cove-shell .steps li {
+	display: grid;
+	grid-template-columns: auto 1fr auto;
+	gap: 8px;
+	align-items: baseline;
+	padding: 7px 10px;
+	border-radius: var(--radius-sm);
+	background: var(--surface-2);
+}
+.cove-shell .steps li strong {
+	font-size: 12px;
+}
+.cove-shell .steps li.active {
+	outline: 2px solid var(--accent);
+	background: var(--accent-soft);
+}
+.cove-shell .steps li.done .mark {
+	color: var(--ok);
+}
+.cove-shell .steps li .mark {
+	font-family: var(--mono);
+	font-size: 12px;
+}
+.cove-shell .callout {
+	border-radius: var(--radius-sm);
+	padding: 10px 12px;
+	background: var(--info-soft);
+	color: var(--text);
+	border: 1px solid color-mix(in srgb, var(--info) 25%, transparent);
+	font-size: 13px;
+	overflow-wrap: anywhere;
+}
+.cove-shell .callout.warn {
+	background: var(--warn-soft);
+	border-color: color-mix(in srgb, var(--warn) 30%, transparent);
+}
+.cove-shell .callout.crit {
+	background: var(--crit-soft);
+	border-color: color-mix(in srgb, var(--crit) 30%, transparent);
+}
+.cove-shell .callout.ok {
+	background: var(--ok-soft);
+	border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+}
+
+/* Tables, forms, chat, preview */
+.cove-shell .cove-table-wrap {
+	width: 100%;
+	overflow-x: auto;
+}
+.cove-shell table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 13px;
+}
+.cove-shell th,
+.cove-shell td {
+	text-align: left;
+	padding: 8px 6px;
+	border-top: 1px solid var(--line);
+	vertical-align: top;
+}
+.cove-shell th {
+	color: var(--muted);
+	font-weight: 600;
+	font-size: 12px;
+	border-top: 0;
+}
+.cove-shell select,
+.cove-shell input[type='text'],
+.cove-shell input[type='search'],
+.cove-shell input[type='password'] {
+	width: 100%;
+	padding: 8px 10px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+}
+.cove-shell input[type='checkbox'] {
+	width: 16px;
+	height: 16px;
+	accent-color: var(--accent);
+}
+.cove-shell .msgs {
+	display: grid;
+	gap: var(--space-3);
+}
+.cove-shell .msg {
+	padding: 10px 12px;
+	border-radius: var(--radius);
+	max-width: 86%;
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+}
+.cove-shell .msg.user {
+	background: var(--accent-soft);
+	justify-self: end;
+}
+.cove-shell .msg.assistant {
+	background: var(--surface-2);
+	justify-self: start;
+}
+.cove-shell textarea {
+	resize: vertical;
+	width: 100%;
+	min-height: 56px;
+	padding: 10px;
+	border-radius: var(--radius-sm);
+	border: 1px solid var(--line);
+	background: var(--surface);
+}
+.cove-shell pre {
+	margin: 0;
+	max-height: 420px;
+	overflow: auto;
+	padding: 10px;
+	border-radius: var(--radius-sm);
+	background: var(--surface-2);
+	font-family: var(--mono);
+	font-size: 12px;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+.cove-shell .preview-box {
+	border: 1px solid var(--line);
+	border-radius: var(--radius-sm);
+	overflow: hidden;
+	background: var(--surface-2);
+}
+.cove-shell .preview-box iframe {
+	width: 100%;
+	height: 340px;
+	border: 0;
+	display: block;
+	background: #0b1020;
+}
+.cove-shell .seg {
+	display: inline-flex;
+	padding: 3px;
+	gap: 2px;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	background: var(--surface-2);
+}
+.cove-shell .seg button {
+	border: 0;
+	background: transparent;
+	padding: 5px 10px;
+	border-radius: 999px;
+	font-size: 12px;
+}
+.cove-shell .seg button[aria-pressed='true'] {
+	background: var(--surface);
+	font-weight: 650;
+	box-shadow: var(--shadow);
+}
+.cove-shell dialog {
+	border: 1px solid var(--line);
+	border-radius: var(--radius);
+	background: var(--surface);
+	color: var(--text);
+	width: min(920px, 94vw);
+	padding: 0;
+	box-shadow: var(--shadow);
+}
+.cove-shell dialog::backdrop {
+	background: rgba(8, 10, 22, 0.55);
+}
+.cove-shell .dialog-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--space-3);
+	padding: var(--space-3) var(--space-4);
+	border-bottom: 1px solid var(--line);
+}
+.cove-shell .dialog-head div:first-child {
+	display: grid;
+}
+.cove-shell .dialog-frame {
+	width: 100%;
+	height: min(70vh, 620px);
+	border: 0;
+	display: block;
+	background: #0b1020;
+}
+.cove-shell .cove-toast {
+	position: fixed;
+	left: 50%;
+	bottom: 20px;
+	transform: translateX(-50%);
+	background: var(--text);
+	color: var(--bg);
+	padding: 9px 14px;
+	border-radius: 999px;
+	box-shadow: var(--shadow);
+	z-index: 40;
+	max-width: min(90vw, 680px);
+	font-size: 13px;
+}
+
+/* Sidebar extension inside native Open WebUI Sidebar */
+.cove-side-scope {
+	padding: 4px 0 4px;
+	color: inherit;
+}
+.cove-side-scope .cove-side-heading {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 6px 10px 4px;
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--muted);
+}
+.cove-side-scope .cove-side-list {
+	display: grid;
+	gap: 1px;
+}
+.cove-side-scope .cove-side-item {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	width: 100%;
+	padding: 7px 10px;
+	border: 0;
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: inherit;
+	text-align: left;
+	text-decoration: none;
+	font-size: 13px;
+	line-height: 1.35;
+}
+.cove-side-scope .cove-side-item:hover {
+	background: var(--surface-2);
+}
+.cove-side-scope .cove-side-item[aria-current='page'] {
+	background: var(--accent-soft);
+	color: var(--accent);
+	font-weight: 650;
+}
+.cove-side-scope .cove-side-item .cove-side-badge {
+	margin-left: auto;
+	font-size: 10px;
+	padding: 1px 7px;
+	border-radius: 999px;
+	background: var(--ok-soft);
+	color: var(--ok);
+}
+.cove-side-scope .cove-side-foot {
+	margin-top: 6px;
+	padding: 6px 10px 2px;
+	border-top: 1px solid var(--line);
+	display: flex;
+	gap: 6px;
+	align-items: center;
+	font-size: 11px;
+	color: var(--muted);
+}
+.cove-side-scope .cove-side-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--muted);
+	flex: none;
+}
+.cove-side-scope .cove-side-dot.ok {
+	background: var(--ok);
+}
+.cove-side-scope .cove-side-dot.warn {
+	background: var(--warn);
+}
+
+@media (max-width: 1020px) {
+	.cove-shell .cols-3,
+	.cove-shell .cols-4 {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+@media (max-width: 860px) {
+	.cove-shell .cove-topbar {
+		padding: var(--space-3) var(--space-4);
+		flex-wrap: wrap;
+	}
+	.cove-shell .cove-top-meta .chip.muted {
+		display: none;
+	}
+	.cove-shell .cove-page-head p {
+		white-space: normal;
+	}
+	.cove-shell .cove-main {
+		padding: var(--space-4);
+	}
+	.cove-shell .cols-2,
+	.cove-shell .cols-3,
+	.cove-shell .cols-4 {
+		grid-template-columns: 1fr;
+	}
+	.cove-shell .msg {
+		max-width: 94%;
+	}
+	.cove-shell .cove-foot-note {
+		padding: 0 var(--space-4) var(--space-4);
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.cove-shell *,
+	.cove-side-scope * {
+		transition: none !important;
+		animation: none !important;
+	}
+}
+
+/* Cove's integrated Code pane retains the native chat header and navigation. */
+.cove-shell.cove-embedded { min-height: 0; background: transparent; }
+.cove-shell.cove-embedded .cove-main { width: min(100%, 920px); margin-inline: auto; padding: 12px 16px 24px; }
+.cove-shell.cove-embedded .card { box-shadow: none; }
+.cove-shell.cove-embedded .card h2 { font-size: 16px; }
+.cove-shell.cove-embedded .msgs { max-height: none; }
+.cove-router-toggle { width: 100%; text-align: start; border: 0; background: transparent; color: inherit; cursor: pointer; }
+.cove-router-links { display: flex; flex-direction: column; padding-inline-start: 15px; }
+.cove-disclosure > summary { cursor: pointer; font-weight: 650; margin-bottom: 10px; }
+.cove-shell .cove-page-head p { white-space: normal; }
+@media (max-width: 640px) {
+	.cove-shell.cove-embedded .cove-main { padding: 8px; }
+	.cove-shell.cove-embedded input, .cove-shell.cove-embedded select { min-width: 0; max-width: 100%; }
+}
+
+/* Original Cove Next light (sage) and dark (warm graphite) identity. */
+.cove-shell,.cove-side-scope {
+  --bg:#fafbf8; --surface:#ffffff; --surface-2:#eef3ef; --line:#dbe3dc;
+  --text:#292822; --muted:#726f67; --accent:#116855; --accent-ink:#ffffff; --accent-soft:#d5efe3;
+  --radius:14px; --radius-sm:9px;
+}
+html.dark .cove-shell,html.dark .cove-side-scope,.cove-shell[data-theme='dark'],.cove-side-scope[data-theme='dark'] {
+  --bg:#21211f; --surface:#2b2b29; --surface-2:#373632; --line:#41413d;
+  --text:#eeeae3; --muted:#b3aea5; --accent:#ec946c; --accent-ink:#21211f; --accent-soft:#4d332b;
+}
+.cove-shell { min-width:0; overflow-wrap:anywhere; transition:max-width 250ms cubic-bezier(.22,1,.36,1); }
+@media(min-width:768px) {
+  .cove-shell.cove-sidebar-open:not(.cove-embedded) {
+    flex:0 1 calc(100% - var(--sidebar-width,304px));
+    width:calc(100% - var(--sidebar-width,304px));
+    max-width:calc(100% - var(--sidebar-width,304px));
+  }
+}
+.cove-shell .cove-main,.cove-shell .card { min-width:0; }
+.cove-shell .badge,.cove-shell .chip { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+.cove-shell .cove-attribution { display:inline-block; margin-inline-start:.4em; }
+.cove-shell .cove-attribution summary,.cove-shell .cove-error-detail summary { cursor:pointer; }
+.cove-shell .cove-error-detail pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:240px; overflow:auto; }
+.app.cove-native {
+  --color-base-0:#fafbf8; --color-base-50:#eef3ef; --color-base-100:#eeeae3; --color-base-200:#dbe3dc;
+  --color-base-300:#c3cdc5; --color-base-400:#9ba79d; --color-base-500:#726f67; --color-base-600:#625f58;
+  --color-base-700:#3d413b; --color-base-800:#373632; --color-base-850:#2b2b29; --color-base-900:#21211f; --color-base-950:#181817; --color-base-1000:#111211;
+}
+.app.cove-native #sidebar-webui-name { font-family:Georgia,serif; font-size:24px; letter-spacing:-.75px; font-weight:500; }
+.app.cove-native .cove-side-item[aria-current="page"] { background:var(--accent-soft); color:var(--accent); }
+.app.cove-native #chat-pane { min-width:0; }
+.app.cove-native [aria-label="Cove conversation engine"] button[aria-pressed="true"] { color:#116855; }
+html.dark .app.cove-native [aria-label="Cove conversation engine"] button[aria-pressed="true"] { color:#ec946c; }
+@media (prefers-reduced-motion:reduce) { .cove-shell{transition:none} }

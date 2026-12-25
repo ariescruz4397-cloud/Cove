@@ -1,0 +1,386 @@
+"""Free-only provider/model and engine eligibility policy for Cove.
+
+Nothing in this module estimates or assumes a paid route is usable. A model is a
+Cove route only when its provider family is explicitly supported and configured
+and the model passes a documented free-tier rule.
+"""
+
+from dataclasses import dataclass, field
+from typing import Literal
+from urllib.parse import urlsplit, urlunsplit
+
+from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
+from free_claude_code.config.settings import Settings
+from free_claude_code.core.model_capabilities import ModelInputModality
+from .guarded_accounts import CUSTOM_ID, admitted_account
+
+# Cove public provider key -> FCC provider id.
+PUBLIC_TO_FCC_PROVIDER: dict[str, str] = {
+    "open_router": "open_router",
+    "google": "gemini",
+    "cloudflare": "cloudflare",
+    "ollama": "ollama",
+    "lmstudio": "lmstudio",
+    "llamacpp": "llamacpp",
+}
+FCC_TO_PUBLIC_PROVIDER: dict[str, str] = {
+    value: key for key, value in PUBLIC_TO_FCC_PROVIDER.items()
+}
+PROVIDER_LABELS: dict[str, str] = {
+    "open_router": "OpenRouter (free models)",
+    "google": "Google AI Studio (free tier)",
+    "cloudflare": "Cloudflare Workers AI",
+    "ollama": "Ollama (local loopback)",
+    "lmstudio": "LM Studio (local loopback)",
+    "llamacpp": "llama.cpp (local loopback)",
+}
+REMOTE_PROVIDERS = frozenset({"open_router", "google", "cloudflare"})
+LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio", "llamacpp"})
+SUPPORTED_ENGINES = frozenset({"chat", "claude", "codex", "opencode", "antigravity"})
+
+# Model substrings that indicate embedding/audio-only endpoints without chat tools.
+_NON_CHAT_HINTS = (
+    "embed",
+    "rerank",
+    "tts",
+    "whisper",
+    "transcribe",
+    "moderation",
+    "image-gen",
+    "-aqa",
+)
+_VISION_HINTS = (
+    "vision",
+    "vl",
+    "llava",
+    "gemini-1.5",
+    "gemini-2",
+    "gemma-3",
+    "pixtral",
+    "gpt-4o",
+    "gpt-4.1",
+    "4o-mini",
+    "-omni",
+    "qwen3.5",
+)
+_FILE_HINTS = (
+    "gemini-",
+    "claude",
+    "gpt-4o",
+    "gpt-4.1",
+)
+
+
+def normalize_public_provider(provider: str) -> str:
+    """Map aliases like 'gemini' to canonical Cove public provider keys."""
+    cleaned = provider.strip()
+    if cleaned in {"gemini", "google_ai_studio"}:
+        return "google"
+    if cleaned == "openrouter":
+        return "open_router"
+    if cleaned in PUBLIC_TO_FCC_PROVIDER or CUSTOM_ID.fullmatch(cleaned):
+        return cleaned
+    raise ValueError(f"Provider '{provider}' is not supported by Cove free-only routing")
+
+
+def fcc_to_public_provider(provider_id: str) -> str:
+    return FCC_TO_PUBLIC_PROVIDER.get(provider_id, provider_id)
+
+
+def public_to_fcc_provider(public_key: str) -> str:
+    return PUBLIC_TO_FCC_PROVIDER.get(public_key, public_key)
+
+
+def is_loopback_base_url(base_url: str | None) -> bool:
+    if not base_url or not base_url.strip():
+        return False
+    try:
+        parsed = urlsplit(base_url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").strip("[]").lower()
+    return host in {"localhost", "127.0.0.1", "::1"}
+
+
+def sanitize_base_url(base_url: str | None) -> str | None:
+    """Return scheme://host[:port]/path without userinfo, query or fragment."""
+    if not base_url:
+        return None
+    try:
+        parsed = urlsplit(base_url.strip())
+        port = f":{parsed.port}" if parsed.port is not None else ""
+    except ValueError:
+        return None
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    return urlunsplit((parsed.scheme, f"{host}{port}", parsed.path.rstrip("/"), "", ""))
+
+
+@dataclass(frozen=True, slots=True)
+class RouteEligibility:
+    ref: str
+    provider_id: str
+    public_provider: str
+    model_id: str
+    supported_provider: bool
+    free: bool
+    free_basis: str
+    configured: bool
+    ready: bool
+    state: str
+    reason: str
+    capabilities: dict[str, bool | None] = field(default_factory=dict)
+    capability_source: str = "heuristic-unverified"
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "id": self.ref,
+            "model": self.model_id,
+            "name": self.model_id.split("/", 2)[-1] if self.provider_id in GUARDED_RELAY_MODELS else self.model_id,
+            "provider": self.public_provider,
+            "fccProvider": self.provider_id,
+            "free": self.free,
+            "freeBasis": self.free_basis,
+            "supportedProvider": self.supported_provider,
+            "configured": self.configured,
+            "ready": self.ready,
+            "state": self.state,
+            "reason": self.reason,
+            "capabilities": self.capabilities,
+            "code": bool(self.capabilities.get("code")),
+            "codeEnabled": bool(self.capabilities.get("code")),
+            "capabilitySource": self.capability_source,
+        }
+
+
+def _non_empty(value: object) -> bool:
+    return value is not None and str(value).strip() != ""
+
+
+def provider_configured(
+    settings: Settings,
+    fcc_provider_id: str,
+    values: dict[str, object] | None = None,
+) -> bool:
+    """Return configuration presence without exposing any secret values.
+
+    ``values`` maps field/env keys to objects having a ``.value`` attribute (FCC's
+    ConfigValueState) or plain strings.
+    """
+    descriptor = PROVIDER_CATALOG.get(fcc_provider_id)
+    if descriptor is not None:
+        ps = settings.providers.get(fcc_provider_id)
+        if ps is None:
+            return False
+        if descriptor.credential_env is not None:
+            if not ps.api_keys or not any(
+                k.get_secret_value().strip() for k in ps.api_keys
+            ):
+                return False
+        for option in descriptor.options:
+            if option.required and not (ps.options.get(option.name) or "").strip():
+                return False
+        if descriptor.local and not is_loopback_base_url(
+            ps.base_url or descriptor.default_base_url
+        ):
+            return False
+        return True
+    custom = settings.custom_provider(fcc_provider_id)
+    if custom is not None:
+        return True
+    return False
+
+
+def model_capabilities(
+    fcc_provider_id: str,
+    model_id: str,
+    cached_input_modalities: frozenset[ModelInputModality] | None = None,
+) -> tuple[dict[str, bool | None], str]:
+    low = model_id.casefold()
+    non_chat = any(h in low for h in _NON_CHAT_HINTS)
+    if cached_input_modalities is not None:
+        vision: bool | None = ModelInputModality.IMAGE in cached_input_modalities
+        source = "fcc-model-metadata"
+    else:
+        vision = True if any(h in low for h in _VISION_HINTS) else None
+        source = "model-name-hint-unverified"
+    code = not non_chat and (
+        fcc_provider_id in SUPPORTED_FCC_PROVIDER_IDS
+        or (fcc_provider_id.startswith("custom_") and fcc_provider_id != "custom_")
+    )
+    file_cap: bool | None = (
+        True if any(h in low for h in _FILE_HINTS) and not non_chat else None
+    )
+    return (
+        {"chat": not non_chat, "code": code, "image": vision, "file": file_cap},
+        source,
+    )
+
+
+SUPPORTED_FCC_PROVIDER_IDS = frozenset(PUBLIC_TO_FCC_PROVIDER.values())
+
+# Dot staging: exact free models through existing guarded local FCC relay.
+GUARDED_RELAY_MODELS = {'custom_11111111111111111111111111111111': ['anthropic/custom_03abba3e74c7417d9cf483b0a80b005a/gemini-3.1-flash-lite', 'anthropic/custom_03abba3e74c7417d9cf483b0a80b005a/gemini-3.5-flash-lite', 'anthropic/custom_03abba3e74c7417d9cf483b0a80b005a/gemini-3-flash-preview', 'anthropic/custom_03abba3e74c7417d9cf483b0a80b005a/gemini-4-hydrogen', 'anthropic/custom_03abba3e74c7417d9cf483b0a80b005a/gemini-helium'], 'custom_22222222222222222222222222222222': ['anthropic/custom_0219474f1dc745da8fdbb022fb572f50/@cf/google/gemma-4-26b-a4b-it', 'anthropic/custom_0219474f1dc745da8fdbb022fb572f50/@cf/openai/gpt-oss-120b', 'anthropic/custom_0219474f1dc745da8fdbb022fb572f50/@cf/openai/gpt-oss-20b', 'anthropic/custom_0219474f1dc745da8fdbb022fb572f50/@cf/qwen/qwen3.8-27b', 'anthropic/custom_0219474f1dc745da8fdbb022fb572f50/@cf/zai-org/glm-4.7-flash'], 'custom_33333333333333333333333333333333': ['anthropic/custom_aaca341aaa1d40aaaa93d72fae29e366/google/gemma-4-26b-a4b-it:free', 'anthropic/custom_aaca341aaa1d40aaaa93d72fae29e366/nvidia/nemotron-3-ultra-550b-a55b:free', 'anthropic/custom_aaca341aaa1d40aaaa93d72fae29e366/nvidia/nemotron-3.5-lightning:free', 'anthropic/custom_aaca341aaa1d40aaaa93d72fae29e366/particle-ai/particle-1:free', 'anthropic/custom_aaca341aaa1d40aaaa93d72fae29e366/recursive/flint-v1.1:free']}
+PROVIDER_LABELS.update({'custom_11111111111111111111111111111111': 'Google AI Studio (guarded free)', 'custom_22222222222222222222222222222222': 'Cloudflare Workers AI (guarded free)', 'custom_33333333333333333333333333333333': 'OpenRouter (guarded free)'})
+
+
+
+def evaluate_route(
+    settings: Settings,
+    ref: str,
+    *,
+    store,
+    values: dict[str, object] | None = None,
+) -> RouteEligibility:
+    """Evaluate whether ``provider/model`` is an eligible free Cove route."""
+    provider_id, sep, model_id = ref.partition("/")
+    public_provider = fcc_to_public_provider(provider_id)
+    custom_def = settings.custom_provider(provider_id) if sep else None
+    is_custom_local = (
+        custom_def is not None
+        and provider_id.startswith("custom_")
+        and provider_id != "custom_"
+        and bool(getattr(custom_def, "base_url", None))
+        and provider_id in GUARDED_RELAY_MODELS
+        and model_id in GUARDED_RELAY_MODELS[provider_id]
+        and str(custom_def.base_url).rstrip("/") == "http://127.0.0.1:8082/v1"
+    )
+    is_custom_local = is_custom_local or (custom_def is not None and admitted_account(custom_def, store.provider_state(provider_id), model_id))
+    supported = (provider_id in PUBLIC_TO_FCC_PROVIDER.values()) or is_custom_local
+    if not sep or not model_id.strip() or not supported:
+        return RouteEligibility(
+            ref=ref,
+            provider_id=provider_id,
+            public_provider=public_provider,
+            model_id=model_id,
+            supported_provider=False,
+            free=False,
+            free_basis="none",
+            configured=False,
+            ready=False,
+            state="unsupported_provider" if not supported else "ineligible",
+            reason=(
+                "Provider is not in Cove's supported set (Google AI Studio, OpenRouter, Cloudflare, or loopback local OpenAI-compatible)."
+            ),
+        )
+
+    capabilities, cap_source = model_capabilities(provider_id, model_id)
+    configured = provider_configured(settings, provider_id, values)
+    provider_state = store.provider_state(public_provider if not is_custom_local else provider_id)
+
+    free = False
+    free_basis = "none"
+    reason = ""
+    if provider_id == "open_router":
+        verified = store.free_verified_entry(ref)
+        if model_id.casefold().endswith(":free"):
+            free, free_basis = True, "openrouter-model-id-free-suffix"
+        elif verified is not None and verified.get("basis") == "openrouter-pricing-zero":
+            free, free_basis = True, "openrouter-provider-reported-zero-pricing"
+        else:
+            reason = "OpenRouter model is neither ':free' nor verified $0 prompt/completion pricing."
+    elif provider_id == "gemini":
+        if bool(provider_state.get("free_confirmed")):
+            free, free_basis = True, "google-ai-studio-free-tier-user-confirmed"
+        else:
+            reason = "Confirm a free-tier Google AI Studio account before routing."
+    elif provider_id == "cloudflare":
+        if bool(provider_state.get("free_confirmed")) and model_id.startswith("@cf/"):
+            free, free_basis = True, "cloudflare-free-allocation-user-confirmed"
+        else:
+            reason = (
+                "Confirm free allocation and select a '@cf/' Workers AI model."
+            )
+    else:
+        # Local OpenAI-compatible providers: only explicitly enabled loopback URLs.
+        base_val = (
+            settings.providers[provider_id].base_url
+            if provider_id in settings.providers
+            else None
+        )
+        if is_custom_local and custom_def is not None:
+            base_val = custom_def.base_url or base_val
+        default_base = (
+            PROVIDER_CATALOG[provider_id].default_base_url
+            if provider_id in PROVIDER_CATALOG
+            else None
+        )
+        effective_base = str(base_val or default_base or "")
+        local_enabled = bool(provider_state.get("local_enabled"))
+        if not is_loopback_base_url(effective_base):
+            reason = f"Local provider base URL must be loopback (got {sanitize_base_url(effective_base) or 'invalid'}); non-loopback endpoints are rejected."
+        elif not local_enabled:
+            reason = "Local provider must be explicitly connected/enabled in Cove."
+        else:
+            configured = configured and provider_configured(settings, provider_id)
+            free = True
+            free_basis = "existing-guarded-free-provider-relay" if is_custom_local else "local-loopback-openai-compatible"
+
+    if not reason and free and not configured:
+        reason = "Provider credentials/configuration are not present."
+    elif not reason and free and configured:
+        reason = "Free route ready." if capabilities["chat"] else "Model does not accept chat."
+
+    ready = free and configured and bool(capabilities["chat"])
+    if not free:
+        state = "ineligible"
+    elif not configured:
+        state = "unconfigured"
+    elif ready:
+        state = "ready"
+    else:
+        state = "ineligible"
+
+    return RouteEligibility(
+        ref=ref,
+        provider_id=provider_id,
+        public_provider=public_provider if not is_custom_local else provider_id,
+        model_id=model_id,
+        supported_provider=True,
+        free=free,
+        free_basis=free_basis,
+        configured=configured,
+        ready=ready,
+        state=state,
+        reason=reason,
+        capabilities=capabilities,
+        capability_source=cap_source,
+    )
+
+
+def check_engine_model(
+    engine: str,
+    eligibility: RouteEligibility,
+) -> tuple[bool, str, str]:
+    """Validate explicit engine-model pairing; never substitutes either one."""
+    if engine not in SUPPORTED_ENGINES:
+        return False, "UNSUPPORTED_ENGINE", f"Engine '{engine}' is not one of chat, claude, codex."
+    if not eligibility.supported_provider:
+        return False, "UNSUPPORTED_PROVIDER", eligibility.reason
+    if not eligibility.free:
+        return False, "MODEL_NOT_FREE", eligibility.reason or "Model is not verified free."
+    if not eligibility.configured:
+        return False, "PROVIDER_NOT_CONFIGURED", eligibility.reason
+    if not eligibility.capabilities.get("chat"):
+        return False, "MODEL_CHAT_UNSUPPORTED", "Model is not a chat model."
+    if engine in {"claude", "codex", "opencode", "antigravity"} and not eligibility.capabilities.get("code"):
+        return (
+            False,
+            "ENGINE_MODEL_UNSUPPORTED",
+            f"Model '{eligibility.model_id}' is not marked tool/code capable for the {engine} engine.",
+        )
+    if engine == "antigravity":
+        leaf = eligibility.model_id.rsplit("/", 1)[-1]
+        is_google = (eligibility.provider_id == "gemini"
+            or (eligibility.provider_id == "custom_11111111111111111111111111111111"
+                and eligibility.model_id in GUARDED_RELAY_MODELS.get(eligibility.provider_id, []))
+            or (eligibility.provider_id.startswith("custom_") and eligibility.model_id == "gemini-4-hydrogen"
+                and eligibility.free_basis == "existing-guarded-free-provider-relay"))
+        if leaf != "gemini-4-hydrogen" or not is_google:
+            return False, "ENGINE_MODEL_UNSUPPORTED", "Antigravity currently supports the verified free Google Gemini 4 Hydrogen route only."
+    return True, "OK", "Engine/model pair accepted."

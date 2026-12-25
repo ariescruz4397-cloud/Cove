@@ -1,0 +1,334 @@
+"""Honest quota reporting backed by provider-reported values only.
+
+Never estimates limits or reset times. Explicitly reports 'dashboard-only',
+'unsupported', 'disconnected' or 'unknown' where a provider has no readable meter.
+"""
+
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+import re
+from typing import Any
+
+from free_claude_code.config.settings import Settings
+from free_claude_code.cove.policy import (
+    LOCAL_PROVIDERS,
+    PROVIDER_LABELS,
+    REMOTE_PROVIDERS,
+    provider_configured,
+    public_to_fcc_provider,
+)
+from free_claude_code.cove.store import CoveStore, utc_now_iso
+
+HttpClientFactory = Callable[[], Any]
+
+
+def _to_number(raw: str | None) -> int | float | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+        return int(value) if value.is_integer() else value
+    except ValueError:
+        return None
+
+
+def _absolute_reset(headers: Mapping[str, str]) -> str | None:
+    """Only compute resetAt from an explicit absolute timestamp header."""
+    lower = {k.lower(): v for k, v in headers.items()}
+    raw = lower.get("x-ratelimit-reset") or lower.get("x-rate-limit-reset")
+    if raw:
+        try:
+            epoch = float(raw.strip())
+            if epoch > 1_000_000_000:  # epoch seconds, not relative seconds
+                return datetime.fromtimestamp(epoch, tz=UTC).isoformat()
+        except ValueError:
+            pass
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.astimezone(UTC).isoformat()
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def parse_rate_headers(
+    provider: str, headers: Mapping[str, str], model: str | None = None
+) -> dict[str, Any]:
+    """Extract RPM/TPM/RPD values verbatim from real provider response headers."""
+    lower = {str(k).lower(): str(v) for k, v in headers.items()}
+
+    def pick(*names: str) -> str | None:
+        for n in names:
+            if n in lower:
+                return lower[n]
+        return None
+
+    rpm_limit = _to_number(pick("x-ratelimit-limit-requests", "x-rate-limit-limit-requests"))
+    rpm_remaining = _to_number(
+        pick("x-ratelimit-remaining-requests", "x-rate-limit-remaining-requests")
+    )
+    tpm_limit = _to_number(pick("x-ratelimit-limit-tokens", "x-rate-limit-limit-tokens"))
+    tpm_remaining = _to_number(
+        pick("x-ratelimit-remaining-tokens", "x-rate-limit-remaining-tokens")
+    )
+    rpd_limit = _to_number(
+        pick("x-ratelimit-limit-requests-day", "x-daily-ratelimit-limit-requests", "x-ratelimit-limit-rpd")
+    )
+    rpd_remaining = _to_number(
+        pick("x-ratelimit-remaining-requests-day", "x-daily-ratelimit-remaining-requests", "x-ratelimit-remaining-rpd")
+    )
+    reset_after = pick(
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "retry-after",
+    )
+    retry_after = _to_number(pick("retry-after"))
+
+    has_any = any(
+        v is not None for v in (rpm_limit, rpm_remaining, tpm_limit, tpm_remaining, rpd_limit)
+    )
+    return {
+        "present": has_any,
+        "rpm": (
+            {
+                "limit": rpm_limit,
+                "remaining": rpm_remaining,
+                "resetAfter": pick("x-ratelimit-reset-requests"),
+            }
+            if (rpm_limit is not None or rpm_remaining is not None)
+            else None
+        ),
+        "tpm": (
+            {
+                "limit": tpm_limit,
+                "remaining": tpm_remaining,
+                "resetAfter": pick("x-ratelimit-reset-tokens"),
+            }
+            if (tpm_limit is not None or tpm_remaining is not None)
+            else None
+        ),
+        "rpd": (
+            {"limit": rpd_limit, "remaining": rpd_remaining}
+            if (rpd_limit is not None or rpd_remaining is not None)
+            else None
+        ),
+        "resetAt": _absolute_reset(lower),
+        "retryAfterSeconds": retry_after,
+        "resetRaw": reset_after,
+        "unit": "requests",
+        "provider": provider,
+        "model": model,
+    }
+
+
+class QuotaCollector:
+    """Combines observed response headers and explicit provider quota endpoints."""
+
+    def __init__(self) -> None:
+        self._observed: dict[str, dict[str, Any]] = {}
+        self._openrouter_key_info: dict[str, Any] | None = None
+
+    def record_headers(
+        self, public_provider: str, headers: Mapping[str, str], model: str | None = None
+    ) -> None:
+        parsed = parse_rate_headers(public_provider, headers, model)
+        if parsed["present"]:
+            parsed["observed_at"] = utc_now_iso()
+            self._observed[public_provider] = parsed
+
+    async def refresh_openrouter_key(
+        self,
+        settings: Settings,
+        *,
+        live_allowed: bool,
+        client_factory: HttpClientFactory | None = None,
+    ) -> dict[str, Any]:
+        """Fetch OpenRouter's official /api/v1/key meter (only in live mode)."""
+        if not live_allowed:
+            return {
+                "updated": False,
+                "reason": "Live provider calls are disabled in this environment.",
+            }
+        ps = settings.providers.get("open_router")
+        key = ps.api_keys[0].get_secret_value() if ps is not None and len(ps.api_keys) else None
+        if not key:
+            return {"updated": False, "reason": "OpenRouter is not configured."}
+        import httpx
+
+        base_url = (ps.base_url or "https://openrouter.ai/api/v1").rstrip("/")
+        close_client = False
+        if client_factory is not None:
+            client = client_factory()
+        else:
+            client = httpx.AsyncClient(timeout=10.0)
+            close_client = True
+        try:
+            resp = await client.get(
+                f"{base_url}/key", headers={"Authorization": f"Bearer {key}"}
+            )
+            if resp.status_code != 200:
+                return {
+                    "updated": False,
+                    "reason": f"OpenRouter /key returned HTTP {resp.status_code}.",
+                }
+            data = resp.json().get("data", {})
+            rate_limit = data.get("rate_limit") if isinstance(data, dict) else None
+            self._openrouter_key_info = {
+                "limit": data.get("limit"),
+                "usage": data.get("usage"),
+                "limit_remaining": data.get("limit_remaining"),
+                "is_free_tier": data.get("is_free_tier"),
+                "rate_limit": rate_limit,
+                "fetched_at": utc_now_iso(),
+            }
+            return {"updated": True, "fetched_at": self._openrouter_key_info["fetched_at"]}
+        except Exception as exc:
+            return {"updated": False, "reason": f"Quota fetch failed ({type(exc).__name__})."}
+        finally:
+            if close_client:
+                await client.aclose()
+
+    def build(
+        self,
+        settings: Settings,
+        values: dict[str, object] | None,
+        store: CoveStore,
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        now = utc_now_iso()
+        local_keys = sorted(
+            key
+            for key in (LOCAL_PROVIDERS | {
+                k for k in store.snapshot()["providers"] if k not in REMOTE_PROVIDERS
+            })
+        )
+
+        for public_key in (*sorted(REMOTE_PROVIDERS), *local_keys):
+            fcc_id = public_to_fcc_provider(public_key)
+            configured = provider_configured(settings, fcc_id, values)
+            provider_flags = store.provider_state(public_key)
+            if public_key in LOCAL_PROVIDERS and not provider_flags.get("local_enabled"):
+                configured = False
+
+            label = PROVIDER_LABELS.get(public_key, public_key)
+            base_item: dict[str, Any] = {
+                "provider": public_key,
+                "label": label,
+                "model": None,
+                "used": None,
+                "limit": None,
+                "unit": None,
+                "counters": {},
+                "resetAt": None,
+                "fetchedAt": now,
+                "source": "none",
+            }
+
+            if not configured:
+                items.append({
+                    **base_item,
+                    "kind": "disconnected",
+                    "availability": "unknown",
+                    "detail": "Provider is not configured. No quota data available.",
+                })
+                continue
+
+            if public_key in LOCAL_PROVIDERS:
+                items.append({
+                    **base_item,
+                    "kind": "unsupported",
+                    "availability": "unsupported",
+                    "source": "local-policy",
+                    "detail": "Local loopback inference has no provider quota meter. Worker concurrency is bounded locally; nothing is estimated.",
+                })
+                continue
+
+            observed = self._observed.get(public_key)
+            if public_key == "open_router" and self._openrouter_key_info is not None:
+                info = self._openrouter_key_info
+                rpm = (info.get("rate_limit") or {}) if isinstance(info.get("rate_limit"), dict) else {}
+                items.append({
+                    **base_item,
+                    "kind": "openrouter",
+                    "availability": "reported",
+                    "unit": "credits",
+                    "used": info.get("usage"),
+                    "limit": info.get("limit"),
+                    "source": "openrouter-get-/api/v1/key",
+                    "fetchedAt": info.get("fetched_at") or now,
+                    "counters": {
+                        "limit_remaining": info.get("limit_remaining"),
+                        "is_free_tier": info.get("is_free_tier"),
+                        "rate_limit_requests": rpm.get("requests"),
+                        "rate_limit_interval": rpm.get("interval"),
+                    },
+                    "detail": "Reported by OpenRouter /api/v1/key. Token/RPD breakdowns are shown only if separately reported.",
+                })
+                continue
+
+            if observed is not None:
+                counters: dict[str, Any] = {}
+                for scope in ("rpm", "tpm", "rpd"):
+                    block = observed.get(scope)
+                    if block is not None:
+                        counters[f"{scope}_limit"] = block.get("limit")
+                        counters[f"{scope}_remaining"] = block.get("remaining")
+                        if block.get("resetAfter") is not None:
+                            counters[f"{scope}_reset_after"] = block["resetAfter"]
+                first_block = next(
+                    (observed.get(s) for s in ("rpm", "rpd", "tpm") if observed.get(s) is not None),
+                    None,
+                )
+                items.append({
+                    **base_item,
+                    "kind": "rate_headers",
+                    "availability": "reported",
+                    "unit": "requests" if first_block and (first_block.get("limit") is not None) else "tokens",
+                    "limit": first_block.get("limit") if first_block else None,
+                    "used": (
+                        (first_block["limit"] - first_block["remaining"])
+                        if first_block and first_block.get("limit") is not None and first_block.get("remaining") is not None
+                        else None
+                    ),
+                    "resetAt": observed.get("resetAt"),
+                    "observedAt": observed.get("observed_at"),
+                    "source": "provider-response-headers",
+                    "counters": counters,
+                    "detail": (
+                        "Snapshot from provider response rate-limit headers (not a running balance; "
+                        "RPD shown as unknown when provider omitted a daily header). Reset duration is raw header text."
+                    ),
+                })
+                continue
+
+            if public_key == "google":
+                items.append({
+                    **base_item,
+                    "kind": "dashboard",
+                    "availability": "dashboard-only",
+                    "source": "google-ai-studio-policy",
+                    "detail": "Google AI Studio free-tier RPM/TPM/RPD limits are per-project and dashboard-reported. Not estimated here; response headers will appear after real requests.",
+                })
+            elif public_key == "cloudflare":
+                items.append({
+                    **base_item,
+                    "kind": "dashboard",
+                    "availability": "dashboard-only",
+                    "source": "cloudflare-policy",
+                    "detail": "Cloudflare Workers AI free allocation usage is reported in the Cloudflare dashboard (GraphQL analytics token not configured). Not estimated here.",
+                })
+            else:
+                items.append({
+                    **base_item,
+                    "kind": "unavailable",
+                    "availability": "unknown",
+                    "source": "no-meter",
+                    "detail": "No provider rate-limit headers observed yet. Use 'Refresh OpenRouter key meter' for official /api/v1/key credit/quota values, or make a request to observe headers.",
+                })
+        return items

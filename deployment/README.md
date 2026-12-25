@@ -1,0 +1,3 @@
+# Deployment notes
+
+This directory holds source only, not a clone of the live service configuration. `free_cloud.py` is the guarded local relay with the credential directory now set by COVE_FREE_CLOUD_CREDENTIAL_DIR. Supply the filename-based secrets privately outside the repository; do not commit them. `provision-official-clis.sh` is the previous CLI provision source; review its paths and pinned versions before executing on a new host. Keep separate private service users, sandboxing and loopback-only binding. The Cove backend depends on a configured local FCC service. Review source settings and service files on the already-authorized MacNAS before reconstructing units. Do not stop NAS/Plex/SSH or modify existing deployments during import.
