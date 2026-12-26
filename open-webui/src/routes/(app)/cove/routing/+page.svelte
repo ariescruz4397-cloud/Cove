@@ -40,6 +40,11 @@
 	// Provider connect state
 	let connectProvider = 'open_router';
 	let connectKey = '';
+    function clearProviderKey() {
+        connectKey = '';
+        const input = document.getElementById('providerKeyInput') as HTMLInputElement | null;
+        if (input) input.value = '';
+    }
 	let connectAccount = '';
 	let connectNickname = '';
 	let subscription: any = null;
@@ -79,9 +84,9 @@
 	let catalogTimer: ReturnType<typeof setTimeout> | null = null;
 
 	$: isAdmin = $user?.role === 'admin';
-	$: visibleConnections = connections.filter(p => p.configured || !String(p.provider).startsWith('custom_'));
+	$: visibleConnections = connections.filter(p => p.onboardedAccount || p.configured || !String(p.provider).startsWith('custom_'));
 	$: catalogOptions = connections.filter(p => p.configured);
-	$: managedConnections = connections.some(p => p.configured && String(p.provider).startsWith('custom_'));
+	$: managedConnections = connections.some(p => !p.deleted && String(p.provider).startsWith('custom_'));
 	$: remoteProvider = !isLocalProvider(connectProvider);
 	$: extraProvider = ['groq','sambanova','kilo','routeway'].includes(connectProvider);
 	$: providerNotice = connections.find(p => p.provider === connectProvider);
@@ -190,14 +195,19 @@
 		providerMutationBusy = true; error = '';
 		try {
 			const out = await coveApi('/providers/delete', {method:'POST', body:{provider:p.provider, confirmDelete:true}});
-			pendingDelete = null; comboTargets = comboTargets.filter(t => !t.startsWith(p.fccProvider + '/'));
+			pendingDelete = null;
+            clearProviderKey();
+            if (p.provider === connectProvider) connectAccount = '';
+            comboTargets = comboTargets.filter(t => !t.startsWith(p.fccProvider + '/'));
 			await loadRoutingData(); await loadCatalog(true);
 			showCoveToast(out.restartRequired ? 'Deleted saved connection; router restart required to clear active credentials.' : 'Deleted provider connection and model approvals.');
 		} catch (err) { error = extractCoveErrorMessage(err); }
 		finally { providerMutationBusy = false; }
 	}
 	async function disconnect(p: any) {
-		if (!isAdmin) return;
+        if (!isAdmin || providerMutationBusy || connectBusy) return;
+        pendingDelete = null;
+        providerMutationBusy = true;
 		error = '';
 		try {
 			await coveApi('/providers/disconnect', { method: 'POST', body: { provider: p.provider } });
@@ -205,7 +215,7 @@
 			await loadRoutingData(); await loadCatalog(true);
 		} catch (err) {
 			error = extractCoveErrorMessage(err);
-		}
+		} finally { providerMutationBusy = false; }
 	}
 
 	function toggleTarget(ref: string) {
@@ -367,7 +377,7 @@
 		</section>
 
 		<div class="grid cols-3">
-			{#each visibleConnections.filter(p => !managedConnections || p.configured) as p (p.provider)}
+			{#each visibleConnections.filter(p => !managedConnections || p.configured || p.onboardedAccount) as p (p.provider)}
 				{@const quotaState = accountQuotaStatus(quotaRows, p.provider)}
 				{@const stateLabel = quotaState || statusLabel(p)}
 				<section class="card">
@@ -388,16 +398,21 @@
 						<small class="muted mono">loopback: {p.baseUrl}</small>
 					{/if}
 					<div class="row">
-						{#if p.onboardedAccount && isAdmin && p.ready}<button class="btn danger" type="button" on:click={() => disconnect(p)}>Disable account</button>{:else if p.configured && String(p.provider).startsWith('custom_')}<span class="badge info">Managed connection</span>{:else if isAdmin && p.configured}
-							<button class="btn danger" type="button" on:click={() => disconnect(p)}>Disconnect</button>
+						{#if p.onboardedAccount && isAdmin && p.configured}<button class="btn danger" type="button" disabled={providerMutationBusy || connectBusy} on:click={() => disconnect(p)}>Disconnect</button>{:else if p.configured && String(p.provider).startsWith('custom_')}<span class="badge info">Managed connection</span>{:else if isAdmin && p.configured}
+							<button class="btn danger" type="button" disabled={providerMutationBusy || connectBusy} on:click={() => disconnect(p)}>Disconnect</button>
 						{/if}
-						{#if isAdmin && p.canReconnect}<button class="btn" type="button" disabled={providerMutationBusy} on:click={() => reconnect(p)}>Reconnect</button>{/if}
-						{#if isAdmin && p.canDelete && pendingDelete?.provider !== p.provider}<button class="btn danger" type="button" disabled={providerMutationBusy} on:click={() => (pendingDelete = p)}>Delete</button>{/if}
+						{#if isAdmin && p.canReconnect}<button class="btn" type="button" disabled={providerMutationBusy || connectBusy} on:click={() => reconnect(p)}>Reconnect</button>{/if}
+						{#if isAdmin && p.canDelete && pendingDelete?.provider !== p.provider}<button class="btn danger" type="button" disabled={providerMutationBusy || connectBusy} on:click={() => (pendingDelete = p)}>Delete</button>{/if}
 						<span class="badge">keys never shown</span>
 					</div>
 					{#if pendingDelete?.provider === p.provider}
 						<div class="callout crit" role="alert">
-							Permanently remove this saved Cove connection, its credentials, model approvals and combo references? Chats and other providers remain. Reconnecting later requires a new test.
+							<strong>Delete {p.name} from Cove?</strong>
+                            <p>This removes its saved credentials and model approvals. Your chats and external provider account stay intact. The API key remains valid at the provider.</p>
+                            {#if p.deleteImpact}
+                                <p>{p.deleteImpact.profiles} saved models · {p.deleteImpact.combos} affected combos · {p.deleteImpact.disabledCombos} left empty and disabled</p>
+                            {/if}
+                            <p>Adding this connection again requires new model tests.</p>
 							<div class="row"><button class="btn danger" type="button" disabled={providerMutationBusy} on:click={() => deleteProvider(p)}>Confirm permanent delete</button><button class="btn quiet" type="button" disabled={providerMutationBusy} on:click={() => (pendingDelete = null)}>Cancel</button></div>
 						</div>
 					{/if}
@@ -493,11 +508,13 @@
 					<div class="stack">
 						<label class="muted" for="providerSelect">Provider</label>
 						<select
-							id="providerSelect"
+							id="providerSelect" disabled={connectBusy || providerMutationBusy}
 							bind:value={connectProvider}
 							aria-label="Free provider"
 							on:change={() => {
 								connectError = ''; noPaidFallbackConfirmed = false; freeConfirmed = false;
+                                clearProviderKey();
+                                connectAccount = ''; verifyConnection = false; existingCloudflareAccount = false;
 								connectBaseUrl = localDefaultUrl(connectProvider);
 							}}
 						>
@@ -561,7 +578,7 @@
 				{#if companionProvider}<a class="btn quiet" href="/cove/quotas">Configure dashboard readings in Quotas</a>{/if}
 
 				<div class="row">
-					<button class="btn" type="button" disabled={!isAdmin || connectBusy || (extraProvider && !noPaidFallbackConfirmed) || (managedConnections && (!connectNickname.trim() || !verifyConnection || !freeConfirmed))} on:click={submitConnect}>
+					<button class="btn" type="button" disabled={!isAdmin || connectBusy || providerMutationBusy || (extraProvider && !noPaidFallbackConfirmed) || (managedConnections && (!connectNickname.trim() || !verifyConnection || !freeConfirmed))} on:click={submitConnect}>
 						<svg aria-hidden="true"><use href="#i-check"></use></svg>
 						{connectBusy ? 'Testing and saving…' : managedConnections ? 'Test & add account' : 'Save provider connection'}
 					</button>

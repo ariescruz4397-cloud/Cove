@@ -95,7 +95,8 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
 class CloudCandidateTests(unittest.TestCase):
     def test_catalog_candidates_are_not_grandfathered(self):
         settings = SimpleNamespace(
-            providers={},
+            providers={name: SimpleNamespace(base_url=None,proxy=None)
+                       for name in ('gemini','cloudflare')},
             custom_provider=lambda key: None)
         st = SimpleNamespace(provider_state=lambda k: {"free_confirmed": True},
                              test_results=lambda ref: {}, profiles=lambda: {})

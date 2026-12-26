@@ -44,6 +44,8 @@ class CoveStore:
         self.path = self.root / "state.json"
         self._lock = threading.RLock()
         self._state = self._load()
+        # A changed setting may still be active in this running FCC generation.
+        self.pending_restart: set[str] = set()
 
     def _load(self) -> dict[str, Any]:
         state = _defaults()
@@ -81,7 +83,10 @@ class CoveStore:
     # ----- Providers -----
     def provider_state(self, public_key: str) -> dict[str, Any]:
         with self._lock:
-            return deepcopy(self._state["providers"].get(public_key, {}))
+            state = deepcopy(self._state["providers"].get(public_key, {}))
+            if public_key in self.pending_restart:
+                state.update(disconnected=True, pending_restart=True)
+            return state
 
     def set_provider_state(self, public_key: str, updates: dict[str, Any]) -> dict[str, Any]:
         # Never persist keys here: reject common secret-looking fields.
@@ -94,6 +99,16 @@ class CoveStore:
             self._state["providers"][public_key] = current
             self._save_locked()
             return deepcopy(current)
+
+    def reset_approvals(self, public_key: str, fcc_id: str) -> None:
+        """Invalidate the previous account without deleting saved combo definitions."""
+        with self._lock:
+            for bucket in ("profiles", "test_results", "free_verified"):
+                for ref in list(self._state[bucket]):
+                    if ref.startswith(fcc_id + "/"):
+                        del self._state[bucket][ref]
+            self._state["providers"][public_key] = {"disconnected": True, "requires_reapproval": True}
+            self._save_locked()
 
     def delete_provider_data(self, public_key: str, fcc_id: str) -> dict[str, int]:
         prefix = fcc_id + "/"
@@ -120,7 +135,7 @@ class CoveStore:
                 if not kept:
                     combo["enabled"] = False
                     for mode, selected in self._state["selected"].items():
-                        if selected == "combo:" + cid:
+                        if selected in ("combo:" + cid, "cove:combo:" + cid):
                             self._state["selected"][mode] = None
             for mode, selected in self._state["selected"].items():
                 if isinstance(selected, str) and (belongs(selected.removeprefix("model:")) or belongs(selected.removeprefix("cove:model:"))):

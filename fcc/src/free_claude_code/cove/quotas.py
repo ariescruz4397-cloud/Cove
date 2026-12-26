@@ -191,6 +191,7 @@ def read_published_quota(provider, path=None):
         return None
 
 def openrouter_daily_counter(data):
+    """Return only the provider-reported free request quota, not spending credits."""
     if not isinstance(data, dict) or data.get("is_free_tier") is not True or type(data.get("limit")) not in (int, float) or data.get("limit") != 0:
         return None
     q = data.get("free_model_daily_requests")
@@ -208,10 +209,12 @@ class QuotaCollector:
     def __init__(self) -> None:
         self._observed: dict[str, dict[str, Any]] = {}
         self._openrouter_key_info: dict[str, Any] | None = None
+        self._generation = 0
 
     def clear_provider(self, public_provider: str) -> None:
         self._observed.pop(public_provider, None)
         if public_provider == "open_router":
+            self._generation += 1
             self._openrouter_key_info = None
 
     def record_headers(
@@ -230,6 +233,8 @@ class QuotaCollector:
         client_factory: HttpClientFactory | None = None,
     ) -> dict[str, Any]:
         """Fetch OpenRouter's official /api/v1/key meter (only in live mode)."""
+        self._generation += 1
+        generation = self._generation
         self._openrouter_key_info = None  # No stale read after a failed refresh.
         if not live_allowed:
             return {
@@ -243,7 +248,7 @@ class QuotaCollector:
         import httpx
 
         base_url = (ps.base_url or "https://openrouter.ai/api/v1").rstrip("/")
-        if base_url != "https://openrouter.ai/api/v1":
+        if base_url != "https://openrouter.ai/api/v1" or getattr(ps, "proxy", None):
             return {"updated": False, "reason": "Only the official OpenRouter key endpoint is supported."}
         close_client = False
         if client_factory is not None:
@@ -260,7 +265,11 @@ class QuotaCollector:
                     "updated": False,
                     "reason": f"OpenRouter /key returned HTTP {resp.status_code}.",
                 }
+            if generation != self._generation:
+                return {"updated": False, "reason": "Connection or sample changed."}
             data = resp.json().get("data", {})
+            if not isinstance(data, dict):
+                return {"updated": False, "reason": "Invalid OpenRouter response."}
             rate_limit = data.get("rate_limit") if isinstance(data, dict) else None
             self._openrouter_key_info = {
                 "limit": data.get("limit"),
@@ -294,6 +303,8 @@ class QuotaCollector:
         )
 
         for public_key in (*sorted(REMOTE_PROVIDERS), *local_keys):
+            if public_key.startswith("custom_") and store.provider_state(public_key).get("deleted"):
+                continue
             fcc_id = public_to_fcc_provider(public_key)
             configured = provider_configured(settings, fcc_id, values)
             provider_flags = store.provider_state(public_key)
@@ -345,6 +356,7 @@ class QuotaCollector:
                     "unit": "requests/day" if daily else None,
                     **(daily or {}),
                     "source": "openrouter-get-/api/v1/key",
+                    "scope": "OpenRouter free model requests for this account",
                     "fetchedAt": info.get("fetched_at") or now,
                     "stale": (datetime.now(UTC) - datetime.fromisoformat(info["fetched_at"])).total_seconds() > 600,
                     "counters": {

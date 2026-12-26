@@ -29,6 +29,29 @@ def _no_store(response: Response) -> None:
     response.headers['Cache-Control'] = 'no-store'
 
 
+async def _reserve_provider_edit(request: Request, admin=Depends(get_admin_user)):
+    orch = get_cove_orchestrator(request)
+    if (getattr(orch, '_provider_edit', False) or getattr(orch, '_submitting', 0)
+            or any(not task.done() for task in getattr(orch, '_tasks', {}).values())):
+        raise HTTPException(409, 'Wait for active Cove work to finish before changing connections.')
+    orch._provider_edit = True
+    try:
+        yield
+    finally:
+        orch._provider_edit = False
+
+
+async def _reserve_submission(request: Request, user=Depends(get_verified_user)):
+    orch = get_cove_orchestrator(request)
+    if getattr(orch, '_provider_edit', False):
+        raise HTTPException(409, 'Provider update in progress. Try again after it finishes.')
+    orch._submitting = getattr(orch, '_submitting', 0) + 1
+    try:
+        yield
+    finally:
+        orch._submitting -= 1
+
+
 router = APIRouter(dependencies=[Depends(_no_store)])
 
 
@@ -229,7 +252,7 @@ async def list_providers(user=Depends(get_verified_user), adapter: FccPrivateAda
     return await _call(adapter.list_providers())
 
 
-@router.post('/providers/connect')
+@router.post('/providers/connect', dependencies=[Depends(_reserve_provider_edit)])
 async def connect_provider(
     body: dict[str, Any],
     admin=Depends(get_admin_user),
@@ -242,7 +265,7 @@ async def connect_provider(
     return await _call(adapter.connect_provider(body))
 
 
-@router.post('/providers/disconnect')
+@router.post('/providers/disconnect', dependencies=[Depends(_reserve_provider_edit)])
 async def disconnect_provider(
     body: dict[str, Any],
     admin=Depends(get_admin_user),
@@ -251,12 +274,12 @@ async def disconnect_provider(
     return await _call(adapter.disconnect_provider(body))
 
 
-@router.post('/providers/reconnect')
+@router.post('/providers/reconnect', dependencies=[Depends(_reserve_provider_edit)])
 async def reconnect_provider(body: dict[str, Any], admin=Depends(get_admin_user), adapter: FccPrivateAdapter = Depends(get_cove_adapter)):
     return await _call(adapter.reconnect_provider(body))
 
 
-@router.post('/providers/delete')
+@router.post('/providers/delete', dependencies=[Depends(_reserve_provider_edit)])
 async def delete_provider(body: dict[str, Any], admin=Depends(get_admin_user), adapter: FccPrivateAdapter = Depends(get_cove_adapter)):
     return await _call(adapter.delete_provider(body))
 
@@ -488,7 +511,7 @@ async def get_build(id: str = Query(...), user=Depends(get_verified_user), orch:
     return {'chat': view, 'chats': orch.store.list_projects(user.id, mode=view.get('mode'))}
 
 
-@router.post('/chat/send')
+@router.post('/chat/send', dependencies=[Depends(_reserve_submission)])
 async def send_chat(
     body: JobSendBody,
     user=Depends(get_verified_user),
@@ -510,7 +533,7 @@ async def send_chat(
     )
 
 
-@router.post('/code/send')
+@router.post('/code/send', dependencies=[Depends(_reserve_submission)])
 async def send_code(
     body: JobSendBody,
     user=Depends(get_verified_user),
@@ -555,8 +578,8 @@ class RetryBody(BaseModel):
     operation_id: str | None = None
 
 
-@router.post('/chat/retry')
-@router.post('/code/retry')
+@router.post('/chat/retry', dependencies=[Depends(_reserve_submission)])
+@router.post('/code/retry', dependencies=[Depends(_reserve_submission)])
 async def retry_job(
     body: RetryBody,
     user=Depends(get_verified_user),

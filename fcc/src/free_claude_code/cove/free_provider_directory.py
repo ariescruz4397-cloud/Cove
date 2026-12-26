@@ -49,7 +49,7 @@ def parse_kilo_models(payload):
             out.pop(mid, None)
             continue
         seen.add(mid)
-        if row.get("isFree") is not True or row.get("autoRouting") or mid.startswith("kilo-auto/"):
+        if row.get("isFree") is not True or row.get("autoRouting", False) is not False or mid.lower().startswith(("kilo-auto/", "auto/")) or mid.lower().split("/")[1].split(":")[0] == "auto":
             continue
         pricing = row.get("pricing")
         if not isinstance(pricing, dict) or not {"prompt", "completion"} <= pricing.keys() or not all(_zero(v) for v in pricing.values()):
@@ -111,7 +111,8 @@ def parse_routeway_models(payload):
             out.pop(mid, None)
             continue
         seen.add(mid)
-        if row.get("available") is not True or row.get("sub") is True:
+        if (row.get("available") is not True or row.get("sub", False) is not False
+                or row.get("autoRouting", False) is not False or mid.lower().startswith(("auto:", "routeway-auto:"))):
             continue
         endpoints = row.get("endpoints")
         price = row.get("pricing")

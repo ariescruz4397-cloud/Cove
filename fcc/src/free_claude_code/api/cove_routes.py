@@ -28,8 +28,29 @@ def _admin_no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
-admin_router = APIRouter(dependencies=[Depends(require_cove_admin), Depends(_admin_no_store)])
-gateway_router = APIRouter(dependencies=[Depends(require_cove_gateway)])
+async def _provider_access(request: Request):
+    # Single-worker FCC. The request-scoped dependency covers streamed responses
+    # until they close, and refuses concurrent edits instead of queuing stale ones.
+    service = get_cove_service(request)
+    editing = request.method == "POST" and "/admin/providers/" in request.url.path
+    if service.editing_providers:
+        raise HTTPException(409, "A provider update is in progress. Refresh and try again.")
+    if editing:
+        service._provider_change_idle()
+        service.editing_providers = True
+    else:
+        service.active_requests += 1
+    try:
+        yield
+    finally:
+        if editing:
+            service.editing_providers = False
+        else:
+            service.active_requests -= 1
+
+
+admin_router = APIRouter(dependencies=[Depends(require_cove_admin), Depends(_admin_no_store), Depends(_provider_access)])
+gateway_router = APIRouter(dependencies=[Depends(require_cove_gateway), Depends(_provider_access)])
 
 
 def get_cove_service(request: Request) -> CoveService:

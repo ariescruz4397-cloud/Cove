@@ -102,6 +102,8 @@ class CoveService:
         self.provider_mode = "live" if self.live_allowed else "fixture"
         self._cooldowns: dict[str, float] = {}
         self._running_targets: set[str] = set()
+        self.active_requests = 0
+        self.editing_providers = False
         self._tasks: set[asyncio.Task[Any]] = set()
         self._cached_settings: Settings | None = None
         self._subscription_models: set[str] = set()
@@ -280,7 +282,7 @@ class CoveService:
         extra = [
             k
             for k in self.store.snapshot()["providers"]
-            if k not in public_keys and k.startswith("custom_")
+            if k not in public_keys and k.startswith("custom_") and not self.store.provider_state(k).get("deleted")
         ]
         connections: list[dict[str, Any]] = []
         for public_key in (*extra, *public_keys):
@@ -305,7 +307,11 @@ class CoveService:
             else:
                 configured_effective = configured
 
-            if flags.get("disconnected"):
+            if flags.get("pending_restart"):
+                configured_effective = False
+                state = "restart_required"
+                reason = "Saved. Restart Cove Router to apply credential changes."
+            elif flags.get("disconnected"):
                 configured_effective = False
                 state = "unconfigured"
                 reason = "Provider deleted. Connect again and test models." if flags.get("deleted") else "Disconnected. Saved credentials and model approvals retained."
@@ -326,7 +332,17 @@ class CoveService:
                 state = "unverified"
                 reason = "Configured, but no ready free models discovered yet. Refresh catalog (in live mode) or verify free model availability."
 
+            prefix = fcc_id + "/"
+            affected = [combo for combo in self.store.combos().values()
+                        if any(str(t.get("model") if isinstance(t, dict) else t).startswith(prefix)
+                               for t in combo.get("targets", []))]
             connections.append({
+                "deleteImpact": {
+                    "profiles": sum(ref.startswith(prefix) for ref in self.store.profiles()),
+                    "combos": len(affected),
+                    "disabledCombos": sum(all(str(t.get("model") if isinstance(t, dict) else t).startswith(prefix)
+                                                for t in combo.get("targets", [])) for combo in affected),
+                },
                 "connection": public_key,
                 "provider": public_key,
                 "fccProvider": fcc_id,
@@ -340,7 +356,7 @@ class CoveService:
                 "disconnected": bool(flags.get("disconnected")),
                 "deleted": bool(flags.get("deleted")),
                 "canDelete": bool(not flags.get("deleted") and (configured_effective or flags.get("disconnected")) and (not public_key.startswith("custom_") or flags.get("guarded_account_family") in GUARDS)),
-                "canReconnect": bool(flags.get("disconnected") and not flags.get("deleted") and configured and not public_key.startswith("custom_")),
+                "canReconnect": bool(flags.get("disconnected") and not flags.get("deleted") and not flags.get("pending_restart") and (configured or flags.get("guarded_account_family") in GUARDS)),
                 "local": public_key in LOCAL_PROVIDERS,
                 "providerDocs": DIRECT_PROVIDER_DETAILS.get(public_key, (None, None))[0],
                 "connectionNotice": DIRECT_PROVIDER_DETAILS.get(public_key, (None, None))[1],
@@ -568,6 +584,7 @@ class CoveService:
             "restartRequired":bool(result.get("restartRequired")),"restartNote":result.get("note"),"keyExposed":False}
 
     async def connect_provider(self, services: ApiServices, body: Mapping[str, Any]) -> dict[str, Any]:
+        self._provider_change_idle()
         if body.get("guardedAccount") is True:
             return await self.connect_guarded_account(services,body)
         if any(k.startswith("custom_") and not v.get("deleted") for k, v in self.store.snapshot()["providers"].items()):
@@ -598,7 +615,11 @@ class CoveService:
                 raise HTTPException(409, "Remove custom proxies or alternative endpoints in native FCC configuration first. Cove accepts only the official endpoint for this provider.")
         updates: dict[str, Any] = {}
         prior = self.store.provider_state(public_key)
+        if prior.get("pending_restart"):
+            raise HTTPException(409, "Restart Cove Router before changing this connection again.")
         if public_key in REMOTE_PROVIDERS:
+            if prior.get("deleted") and not key:
+                raise HTTPException(400, "Enter a new credential after deleting a connection.")
             if not free_confirmed:
                 raise HTTPException(
                     status_code=400,
@@ -658,7 +679,11 @@ class CoveService:
 
         # A reconnect using the retained credential preserves test timestamps;
         # supplying a new credential or explicitly changed local URL requires re-test.
-        same = prior.get("disconnected") and not prior.get("deleted") and not updates
+        same = not updates and not prior.get("deleted") and bool(prior.get("connected_at"))
+        if updates:
+            if result.get("restartRequired"):
+                self.store.pending_restart.add(public_key)
+            self.store.reset_approvals(public_key, fcc_id)
         flags: dict[str, Any] = {
             "connected_at": prior.get("connected_at") if same else utc_now_iso(),
             "disconnected": False, "deleted": False,
@@ -693,7 +718,7 @@ class CoveService:
         }
 
     def _provider_change_idle(self) -> None:
-        if self._running_targets or any(j.get("status") == "running" or j.get("pending") for j in self.store.snapshot()["jobs"].values()):
+        if self.active_requests or self._running_targets or any(j.get("status") == "running" or j.get("pending") for j in self.store.snapshot()["jobs"].values()):
             raise HTTPException(409, "Wait for provider tests to finish before changing connections.")
 
     async def disconnect_provider(self, services: ApiServices, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -703,9 +728,10 @@ class CoveService:
         if flags.get("guarded_account_family") in GUARDS:
             # Disable immediately at route admission, including combos. Native
             # config remains intact for rollback; no original managed keys touched.
-            self.store.set_provider_state(raw, {"local_enabled":False,"free_confirmed":False,"disconnected":True})
+            self.store.set_provider_state(raw, {"disconnected": True})
+            self.quotas.clear_provider(raw)
             return {"disconnected":True,"connection":raw,"credentialRetained":True}
-        if raw.startswith("custom_"):
+        if raw.strip().startswith("custom_"):
             raise HTTPException(403,"Existing managed account removal requires its original gateway administrator.")
         try:
             public_key = normalize_public_provider(raw)
@@ -722,8 +748,15 @@ class CoveService:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         flags = self.store.provider_state(key)
-        if key.startswith("custom_") or not flags.get("disconnected") or flags.get("deleted"):
+        if flags.get("pending_restart") or not flags.get("disconnected") or flags.get("deleted"):
             raise HTTPException(409, "Use provider onboarding for a new connection.")
+        if key.startswith("custom_"):
+            from .guarded_accounts import admitted_account
+            restored = dict(flags, local_enabled=True, free_confirmed=True)
+            if not admitted_account(self.settings_of(services).custom_provider(key), restored):
+                raise HTTPException(409, "Saved guarded connection is unavailable.")
+            self.store.set_provider_state(key, dict(disconnected=False, local_enabled=True, free_confirmed=True))
+            return {"reconnected": True, "connection": key}
         if not provider_configured(self.settings_of(services), public_to_fcc_provider(key)):
             raise HTTPException(409, "Saved credential is unavailable. Use Connect.")
         self.store.set_provider_state(key, {"disconnected": False})
@@ -761,6 +794,8 @@ class CoveService:
                 if source is not None and source.value == "process":
                     raise HTTPException(409, f"{env_key} is locked by process environment. It cannot be permanently removed here.")
                 if env_key not in fields:
+                    if env_key in snapshot.values and snapshot.values[env_key]:
+                        raise HTTPException(409, "A saved setting cannot be cleared by Cove.")
                     continue
                 if env_key == desc.credential_env:
                     field = fields[env_key]
@@ -776,6 +811,8 @@ class CoveService:
             result = await self._apply_local_config(services, updates, reason="cove_delete_provider")
         else:
             result = {"restartRequired": False}
+        if result.get("restartRequired"):
+            self.store.pending_restart.add(key)
         removed = self.store.delete_provider_data(key, fid)
         for ref in list(self._cooldowns):
             if ref.startswith(fid + "/"):

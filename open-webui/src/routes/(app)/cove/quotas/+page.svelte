@@ -56,6 +56,7 @@
 			else data = await coveApi('/quotas');
 			error = '';
 		} catch (err) {
+			data = null;
 			error = extractCoveErrorMessage(err);
 		} finally {
 			loading = false;
@@ -122,7 +123,7 @@
 						</span>
 					</div>
 					<small class="muted">{q.model ? displayModelName(q.model) : ''}</small>
-					<p class="big">{bigLabel(q, pct)}</p>
+					<p class="big">{q.stale ? 'Last reading' : bigLabel(q, pct)}</p>
 					{#if pct !== null}
 						<progress class="bar {tone}" max="100" value={Math.round(pct)} aria-label="{Math.round(pct)}% used"></progress>
 					{/if}
@@ -133,7 +134,9 @@
 							{friendlyCoveText(q.detail || 'No numeric quota balance reported by this provider.')}
 						{/if}
 					</small>
-					{#if q.stale}<span class="badge warn">Last snapshot · refresh pending</span>{/if}
+					{#if q.scope}<small class="muted">{q.scope}</small>{/if}
+                    {#if q.stale}<span class="badge warn">Stale snapshot · refresh to check</span>{/if}
+                    {#if q.kind === 'openrouter' && !q.resetAt}<small class="muted">Daily reset time unavailable</small>{/if}
 					{#if q.resetAt}<small class="muted">Resets {new Date(q.resetAt).toLocaleString()}</small>{/if}
 					<small class="muted mono">
 						source: {q.source || 'none'} · fetched: {q.fetchedAt || q.observedAt || 'never'}

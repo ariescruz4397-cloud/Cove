@@ -330,7 +330,7 @@ def openrouter_catalog_for(settings: Settings, store) -> dict[str, bool]:
     if store.provider_state("open_router").get("disconnected") or not store.provider_state("open_router").get("free_confirmed"):
         return {}
     base = str(ps.base_url or OFFICIAL_BASE_URL).rstrip("/")
-    if base != OFFICIAL_BASE_URL:
+    if base != OFFICIAL_BASE_URL or getattr(ps, "proxy", None):
         return {}
     return verified_openrouter_models()
 
@@ -482,6 +482,11 @@ def evaluate_route(
             free = True
             free_basis = "existing-guarded-free-provider-relay" if is_custom_local else "local-loopback-openai-compatible"
 
+    if provider_id in {"gemini", "cloudflare"} and free:
+        ps = settings.providers.get(provider_id)
+        official = PROVIDER_CATALOG[provider_id].default_base_url
+        if ps is None or getattr(ps, "proxy", None) or str(ps.base_url or official).rstrip("/") != str(official).rstrip("/"):
+            free, free_basis, reason = False, "none", "Official direct endpoint required."
     if provider_id not in {"llamacpp", "open_router", "kilo", "routeway", *ADDITIONAL_FIXED_MODELS} and ref not in FREE_TIER_CANDIDATES_4274:
         free, free_basis = False, "none"
         reason = "Outside the verified 4274 free-tier candidate list."
