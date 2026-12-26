@@ -64,8 +64,9 @@ from .policy import (
     sanitize_base_url,
 )
 from .quotas import QuotaCollector
-from .free_provider_directory import ADDITIONAL_FIXED_MODELS, DIRECT_PROVIDER_DETAILS, PROVIDER_RESEARCH
-from .policy import kilo_catalog_for, routeway_catalog_for
+from .free_provider_directory import ADDITIONAL_FIXED_MODELS, BATCH_CREDENTIAL_KINDS, DIRECT_PROVIDER_DETAILS, PROVIDER_RESEARCH
+from .free_credential import bind_free_credential
+from .policy import batch_credential_current, clod_catalog_for, kilo_catalog_for, routeway_catalog_for
 from .router import COMBO_PREFIX, MODEL_PREFIX, SUBSCRIPTION_PREFIX, CoveModelRouter, route_kind
 from free_claude_code.providers.openai_codex.auth import saved_connection_state
 from .security import redact_secrets
@@ -201,6 +202,8 @@ class CoveService:
             ids.update(kilo_catalog_for(self.settings_of(services), self.store))
         if fcc_id == "routeway":
             ids.update(routeway_catalog_for(self.settings_of(services), self.store))
+        if fcc_id == "clod":
+            ids.update(clod_catalog_for(self.settings_of(services), self.store))
         cached_fn = getattr(services.requests, "cached_model_ids", None)
         if callable(cached_fn):
             try:
@@ -322,6 +325,9 @@ class CoveService:
                     if public_key in LOCAL_PROVIDERS
                     else "Provider credentials/configuration not present."
                 )
+            elif public_key in BATCH_CREDENTIAL_KINDS and not batch_credential_current(settings, fcc_id, flags):
+                state = "unverified"
+                reason = "The exact saved credential needs a new free-plan confirmation before any model can be tested."
             elif public_key in REMOTE_PROVIDERS and not free_confirmed:
                 state = "unverified"
                 reason = "Credentials exist, but free-tier account confirmation is not recorded. Free routing stays disabled until confirmed."
@@ -360,6 +366,8 @@ class CoveService:
                 "local": public_key in LOCAL_PROVIDERS,
                 "providerDocs": DIRECT_PROVIDER_DETAILS.get(public_key, (None, None))[0],
                 "connectionNotice": DIRECT_PROVIDER_DETAILS.get(public_key, (None, None))[1],
+                "freeCredentialKind": BATCH_CREDENTIAL_KINDS.get(public_key, (None, None))[0],
+                "freeCredentialRequirement": BATCH_CREDENTIAL_KINDS.get(public_key, (None, None))[1],
                 "freeConfirmed": free_confirmed,
                 "localEnabled": local_enabled,
                 "baseUrl": base_url,
@@ -606,6 +614,13 @@ class CoveService:
         desc = PROVIDER_CATALOG[fcc_id]
         key = str(body.get("key") or "").strip()
         free_confirmed = body.get("freeConfirmed") is True
+        batch_req = BATCH_CREDENTIAL_KINDS.get(public_key)
+        if batch_req is not None and (body.get("freeCredentialKind") != batch_req[0] or not key):
+            raise HTTPException(400, "Enter the dedicated free credential and confirm its exact provider-specific plan before saving. Existing credentials cannot be silently re-attested.")
+        if batch_req is not None and (not free_confirmed or body.get("noPaidFallbackConfirmed") is not True):
+            raise HTTPException(400, "Confirm the free-only account with no paid balance or fallback.")
+        # Store only a salted binding, never a raw credential in Cove state.
+        binding = bind_free_credential(key) if batch_req is not None else None
 
         if public_key in DIRECT_PROVIDER_DETAILS:
             if body.get("noPaidFallbackConfirmed") is not True:
@@ -690,6 +705,9 @@ class CoveService:
         }
         if public_key in DIRECT_PROVIDER_DETAILS:
             flags["no_paid_fallback_confirmed"] = True
+        if batch_req is not None:
+            flags["free_credential_kind"] = batch_req[0]
+            flags["credential_binding"] = binding
         if public_key in REMOTE_PROVIDERS:
             flags["free_confirmed"] = True
         else:

@@ -581,6 +581,16 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
         ),
         reasoning_delta_field="reasoning",
     ),
+    "clod": OpenAIChatProfile(
+        OpenAIChatRequestPolicy("CLOD", ReasoningReplayMode.REASONING_CONTENT,
+                                default_max_tokens=2000, reject_extra_body_message="CLoD free sandbox does not accept extra body overrides."),
+        NO_REASONING,
+    ),
+    "modelscope": OpenAIChatProfile(
+        OpenAIChatRequestPolicy("MODELSCOPE", ReasoningReplayMode.REASONING_CONTENT,
+                                reject_extra_body_message="ModelScope first-party free inference does not accept extra body overrides."),
+        NO_REASONING,
+    ),
     "routeway": OpenAIChatProfile(
         OpenAIChatRequestPolicy("ROUTEWAY", ReasoningReplayMode.REASONING_CONTENT),
         NO_REASONING,

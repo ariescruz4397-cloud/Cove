@@ -25,6 +25,7 @@ from free_claude_code.cove.policy import (
 )
 from free_claude_code.cove.store import CoveStore, utc_now_iso
 from .guarded_accounts import GUARDS
+from .free_provider_directory import BATCH_CREDENTIAL_KINDS
 
 HttpClientFactory = Callable[[], Any]
 
@@ -413,7 +414,15 @@ class QuotaCollector:
                 items.append({**base_item, "kind": "dashboard", "availability": "dashboard-only", "source": "guarded-local-relay", "detail": "A live quota reading has not been published for this account. Use provider dashboard; no numbers are estimated." + observed_detail})
                 continue
 
-            if public_key == "google":
+            if public_key in BATCH_CREDENTIAL_KINDS:
+                items.append({
+                    **base_item,
+                    "kind": "dashboard",
+                    "availability": "dashboard-only",
+                    "source": "documented-provider-free-policy",
+                    "detail": "Account-specific free quota is not verified by this meter. Check the provider dashboard; observed request headers may appear after actual requests. No limits or remaining balances are estimated.",
+                })
+            elif public_key == "google":
                 items.append({
                     **base_item,
                     "kind": "dashboard",

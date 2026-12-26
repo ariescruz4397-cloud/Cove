@@ -331,6 +331,13 @@ def _quota_view(cove: CoveService, settings) -> list[dict[str, Any]]:
             row["dashboardUrl"] = "https://dash.cloudflare.com/"
         elif "openrouter" in label or provider == "open_router":
             row["dashboardUrl"] = "https://openrouter.ai/settings/keys"
+        elif provider in {"clod", "modelscope", "nvidia_nim", "cohere"}:
+            row["dashboardUrl"] = {
+                "clod": "https://app.clod.io/",
+                "modelscope": "https://modelscope.cn/my/myaccesstoken",
+                "nvidia_nim": "https://build.nvidia.com/settings",
+                "cohere": "https://dashboard.cohere.com/",
+            }[provider]
         fcc_id = public_to_fcc_provider(provider)
         row["cooldownSeconds"] = max(
             (cove.cooldown_remaining(ref) for ref in cove._cooldowns if ref.startswith(fcc_id + "/")), default=0

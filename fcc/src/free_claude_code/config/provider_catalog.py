@@ -594,6 +594,18 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
         default_base_url=CEREBRAS_DEFAULT_BASE,
         proxy_env="CEREBRAS_PROXY",
     ),
+    "clod": ProviderDescriptor(
+        provider_id="clod", display_name="CLōD", website_url="https://app.clod.io/",
+        logo_filename="openrouter.svg", credential_env="CLOD_API_KEY",
+        credential_url="https://app.clod.io/docs/keys-and-usage",
+        default_base_url="https://api.clod.io/v1",
+    ),
+    "modelscope": ProviderDescriptor(
+        provider_id="modelscope", display_name="ModelScope", website_url="https://modelscope.cn/",
+        logo_filename="openrouter.svg", credential_env="MODELSCOPE_API_KEY",
+        credential_url="https://modelscope.cn/my/myaccesstoken",
+        default_base_url="https://api-inference.modelscope.cn/v1",
+    ),
     "routeway": ProviderDescriptor(
         provider_id="routeway",
         display_name="Routeway",

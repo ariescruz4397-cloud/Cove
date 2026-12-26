@@ -20,6 +20,7 @@ from openai.types.chat.chat_completion_chunk import ChatCompletionChunk, ChoiceD
 from openai.types.chat.completion_create_params import CompletionCreateParamsStreaming
 
 from free_claude_code.application.errors import InvalidRequestError
+from .clod_guard import restrict_clod_chat
 from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.application.ports import ProviderCall
 from free_claude_code.core.anthropic import (
@@ -706,6 +707,8 @@ class _ChatAttempt(TransportAttempt):
             self._validating = True
             await request.validate_prepared_body(self.sent_body)
             self._validating = False
+        if request.behavior.profile.provider_name == "CLOD":
+            self.sent_body = restrict_clod_chat(self.sent_body)
         if request.native_chat:
             self.sent_body = _sdk_create_body(self.sent_body)
         create_body: dict[str, JsonTree[Omit | None]] = dict(self.sent_body)

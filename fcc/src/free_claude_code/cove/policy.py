@@ -17,7 +17,11 @@ from free_claude_code.config.settings import Settings
 from free_claude_code.core.model_capabilities import ModelInputModality
 from .guarded_accounts import CUSTOM_ID, admitted_account
 from .openrouter_catalog import OFFICIAL_BASE_URL, verified_openrouter_models
-from .free_provider_directory import ADDITIONAL_FIXED_MODELS, KILO_BASE, ROUTEWAY_BASE, verified_kilo_models, verified_routeway_models
+from .free_provider_directory import (
+    ADDITIONAL_FIXED_MODELS, BATCH_CREDENTIAL_KINDS, KILO_BASE,
+    ROUTEWAY_BASE, verified_clod_models, verified_kilo_models, verified_routeway_models,
+)
+from .free_credential import credential_binding_matches
 
 # Cove public provider key -> FCC provider id.
 PUBLIC_TO_FCC_PROVIDER: dict[str, str] = {
@@ -28,6 +32,10 @@ PUBLIC_TO_FCC_PROVIDER: dict[str, str] = {
     "sambanova": "sambanova",
     "kilo": "kilo",
     "routeway": "routeway",
+    "clod": "clod",
+    "modelscope": "modelscope",
+    "nvidia_nim": "nvidia_nim",
+    "cohere": "cohere",
     "ollama": "ollama",
     "lmstudio": "lmstudio",
     "llamacpp": "llamacpp",
@@ -43,11 +51,15 @@ PROVIDER_LABELS: dict[str, str] = {
     "sambanova": "SambaNova (developer evaluation)",
     "kilo": "Kilo Gateway (free models)",
     "routeway": "Routeway (free models)",
+    "clod": "CLōD ($0 sandbox only)",
+    "modelscope": "ModelScope (first-party free inference)",
+    "nvidia_nim": "NVIDIA NIM (developer evaluation)",
+    "cohere": "Cohere (trial evaluation)",
     "ollama": "Ollama (local loopback)",
     "lmstudio": "LM Studio (local loopback)",
     "llamacpp": "llama.cpp (local loopback)",
 }
-REMOTE_PROVIDERS = frozenset({"open_router", "google", "cloudflare", "groq", "sambanova", "kilo", "routeway"})
+REMOTE_PROVIDERS = frozenset({"open_router", "google", "cloudflare", "groq", "sambanova", "kilo", "routeway", *BATCH_CREDENTIAL_KINDS})
 LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio", "llamacpp"})
 SUPPORTED_ENGINES = frozenset({"chat", "claude", "codex", "opencode", "antigravity"})
 
@@ -357,6 +369,29 @@ def routeway_catalog_for(settings: Settings, store) -> dict[str, bool]:
     return verified_routeway_models()
 
 
+def batch_credential_current(settings: Settings, provider: str, flags) -> bool:
+    """Require the exact owner-attested credential and official direct endpoint."""
+    requirement = BATCH_CREDENTIAL_KINDS.get(provider)
+    ps = settings.providers.get(provider)
+    desc = PROVIDER_CATALOG.get(provider)
+    return bool(
+        requirement and ps and desc and flags.get("free_confirmed") is True
+        and flags.get("no_paid_fallback_confirmed") is True
+        and flags.get("free_credential_kind") == requirement[0]
+        and not flags.get("deleted") and not flags.get("pending_restart")
+        and str(ps.base_url or desc.default_base_url).rstrip("/") == str(desc.default_base_url).rstrip("/")
+        and not ps.proxy
+        and credential_binding_matches(ps.api_keys, flags.get("credential_binding"))
+    )
+
+
+def clod_catalog_for(settings: Settings, store) -> dict[str, bool]:
+    flags = store.provider_state("clod")
+    if flags.get("disconnected") or not batch_credential_current(settings, "clod", flags):
+        return {}
+    return verified_clod_models()
+
+
 def evaluate_route(
     settings: Settings,
     ref: str,
@@ -427,14 +462,28 @@ def evaluate_route(
             cap_source = "routeway-live-model-metadata"
         else:
             reason = "Routeway requires an official confirmed-free connection and an exact zero-price text model."
+    elif provider_id == "clod":
+        verified = clod_catalog_for(settings, store)
+        if model_id in verified:
+            free, free_basis = True, "clod-free-allowance-sandbox-owner-confirmed"
+            capabilities["code"] = capabilities["code"] and verified[model_id]
+            # This reviewed integration is text-only; do not advertise paid media.
+            capabilities["image"] = capabilities["file"] = False
+            cap_source = "clod-live-free-text-catalog"
+        else:
+            reason = "CLoD requires a confirmed dedicated zero-dollar sandbox key and a current allowance-eligible text model."
     elif provider_id in ADDITIONAL_FIXED_MODELS:
         ps = settings.providers.get(provider_id)
         desc = PROVIDER_CATALOG[provider_id]
         if (ps is not None and provider_state.get("free_confirmed")
             and provider_state.get("no_paid_fallback_confirmed")
             and str(ps.base_url or desc.default_base_url).rstrip("/") == str(desc.default_base_url).rstrip("/")
-            and not ps.proxy and model_id in ADDITIONAL_FIXED_MODELS[provider_id]):
+            and not ps.proxy and model_id in ADDITIONAL_FIXED_MODELS[provider_id]
+            and (provider_id not in BATCH_CREDENTIAL_KINDS or batch_credential_current(settings, provider_id, provider_state))):
             free, free_basis = True, provider_id + "-documented-free-plan-user-confirmed"
+            if provider_id in BATCH_CREDENTIAL_KINDS:
+                # Candidate text/Chat support only until live capability probes.
+                capabilities["image"] = capabilities["file"] = False
         else:
             reason = "Requires official endpoint, confirmed billing-disabled free account and a documented free chat model."
     elif provider_id == "open_router":
@@ -487,7 +536,7 @@ def evaluate_route(
         official = PROVIDER_CATALOG[provider_id].default_base_url
         if ps is None or getattr(ps, "proxy", None) or str(ps.base_url or official).rstrip("/") != str(official).rstrip("/"):
             free, free_basis, reason = False, "none", "Official direct endpoint required."
-    if provider_id not in {"llamacpp", "open_router", "kilo", "routeway", *ADDITIONAL_FIXED_MODELS} and ref not in FREE_TIER_CANDIDATES_4274:
+    if provider_id not in {"llamacpp", "open_router", "kilo", "routeway", "clod", *ADDITIONAL_FIXED_MODELS} and ref not in FREE_TIER_CANDIDATES_4274:
         free, free_basis = False, "none"
         reason = "Outside the verified 4274 free-tier candidate list."
 

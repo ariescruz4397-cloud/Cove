@@ -31,7 +31,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         app.dependency_overrides[get_services]=lambda:self.services
         self.client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://127.0.0.1/cove/admin/',headers={'Authorization':'Bearer '+token})
         self.addAsyncCleanup(self.client.aclose)
-        for name in ('verified_openrouter_models','verified_kilo_models','verified_routeway_models'):
+        for name in ('verified_openrouter_models','verified_kilo_models','verified_routeway_models','verified_clod_models'):
             m=patch.object(policy,name,return_value={})
             m.start()
             self.addCleanup(m.stop)
@@ -356,7 +356,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
 
     async def test_selector_only_choices_are_not_api_providers(self):
         from free_claude_code.cove.free_provider_directory import PROVIDER_RESEARCH
-        self.assertEqual(len(PROVIDER_RESEARCH),11)
+        self.assertEqual(len(PROVIDER_RESEARCH),7)
         for name in ['auth:chatgpt', *('research:'+p[0] for p in PROVIDER_RESEARCH)]:
             r=await self.send('connect',name,400,key=self.secret,freeConfirmed=True,noPaidFallbackConfirmed=True)
             self.assertEqual(r['detail']['code'],'UNSUPPORTED_COVE_PROVIDER')
@@ -388,3 +388,69 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                 result=await self.client.post('routing/combos',json={'name':'manual','targets':[target]})
                 self.assertEqual(result.status_code,422)
                 self.assertFalse(self.st.get_combo('manual'))
+
+    async def test_batch2_owner_attestation_and_credential_binding(self):
+        from free_claude_code.cove.free_provider_directory import BATCH_CREDENTIAL_KINDS
+        from pydantic import SecretStr
+        candidates = {
+            "clod": "clod/qwen3p5-9b", "modelscope": "zai-org/GLM-5.1",
+            "nvidia_nim": "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "cohere": "north-mini-code-1.0",
+        }
+        with patch.object(policy, "verified_clod_models", return_value={"clod/qwen3p5-9b": True}):
+            for provider, model in candidates.items():
+                with self.subTest(provider=provider):
+                    kind = BATCH_CREDENTIAL_KINDS[provider][0]
+                    common = dict(key=self.secret, freeConfirmed=True, noPaidFallbackConfirmed=True)
+                    await self.send("connect", provider, 400, **common)
+                    await self.send("connect", provider, 400, freeCredentialKind="wrong-plan", **common)
+                    await self.send("connect", provider, 200, freeCredentialKind=kind, **common)
+                    self.load()
+                    ref=f"{provider}/{model}"
+                    flags=self.st.provider_state(provider)
+                    self.assertTrue(policy.batch_credential_current(self.settings, provider, flags))
+                    el=self.c.eligibility_for(ref,self.settings)
+                    self.assertTrue(el.free)
+                    self.assertFalse(el.ready)
+                    self.assertFalse(self.c.eligibility_for(f"{provider}/paid-or-unknown",self.settings).free)
+                    self.assertFalse(self.c.eligibility_for(ref+":auto",self.settings).free)
+                    ps=self.settings.providers[provider]
+                    changed=ps.model_copy(update={"api_keys": (SecretStr("synthetic-different-key"),)})
+                    settings=self.settings.model_copy(update={"providers": {**self.settings.providers, provider: changed}})
+                    self.assertFalse(policy.batch_credential_current(settings,provider,flags))
+                    self.assertFalse(self.c.eligibility_for(ref,settings).free)
+                    output=(await self.client.get("providers")).text
+                    self.assertNotIn(flags["credential_binding"]["digest"], output)
+                    await self.send("disconnect", provider)
+                    self.assertFalse(self.c.eligibility_for(ref,self.settings).free)
+                    await self.send("reconnect", provider)
+                    self.assertTrue(self.c.eligibility_for(ref,self.settings).free)
+                    await self.send("delete",provider,confirmDelete=True)
+                    self.load()
+                    self.assertFalse(self.c.eligibility_for(ref,self.settings).free)
+
+    def test_clod_catalog_and_wire_guard(self):
+        from free_claude_code.cove.free_provider_directory import parse_clod_models, CLOD_BASE
+        from free_claude_code.providers.openai_chat.clod_guard import restrict_clod_chat
+        from free_claude_code.application.errors import InvalidRequestError
+        import copy
+        row={"id":"clod/test","free":True,"deprecated":False,"types":[{"key":"text-text"}],
+             "input_modalities":["text"],"capabilities":{"tools":True},
+             "pricing":{"currency":"USD","prices":[
+                 {"key":"input_per_1m_tokens","price":0.2,"unit":"tokens","per_quantity":1000000},
+                 {"key":"output_per_1m_tokens","price":0.5,"unit":"tokens","per_quantity":1000000}]}}
+        payload={"schema_version":1,"api_base_url":CLOD_BASE,"currency":"USD","models":[row]}
+        self.assertEqual(parse_clod_models(payload),{"clod/test":True})
+        for delta in ({"free":False},{"deprecated":True},{"id":"clod/test:auto"},{"types":[{"key":"text-image"}]},{"pricing":{}},{"input_modalities":[]}):
+            changed=copy.deepcopy(payload); changed["models"][0].update(delta)
+            self.assertEqual(parse_clod_models(changed),{})
+        duplicate=copy.deepcopy(payload);duplicate["models"].append(row)
+        self.assertEqual(parse_clod_models(duplicate),{})
+        payload={"model":"clod/test","messages":[{"role":"user","content":"test"}],"max_tokens":10000}
+        self.assertEqual(restrict_clod_chat(payload)["max_tokens"],2000)
+        self.assertEqual(restrict_clod_chat({"model":"clod/test","messages":[{"role":"user","content":"test"}]})["max_tokens"],2000)
+        for delta in ({"extra_body":{"paid":True}},{"n":2},{"tools":[{"type":"web_search"}]},
+                      {"messages":[{"role":"user","content":"a"*8000}]},
+                      {"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid"}}]}]}):
+            with self.assertRaises(InvalidRequestError):
+                restrict_clod_chat({**payload,**delta})

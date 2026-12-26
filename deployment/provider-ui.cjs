@@ -16,7 +16,7 @@ async function main(){
    const [name,url,reason]=JSON.parse('['+line.trim().slice(1,-2)+']')
    return {name,url,reason}
  })
- assert.equal(pending.length,11)
+ assert.equal(pending.length,7)
  const other={provider:'sambanova',name:'Restart fixture',configured:false,state:'restart_required',freeModels:0,readyModels:0}
  let pendingRestart=false
  let blank=false
@@ -105,7 +105,7 @@ async function main(){
   assert.equal(await accountCard.count(),0)
   assert.equal(await btn('Test all free models').count(),0)
   assert.equal(await picker.locator('optgroup').count(),3)
-  assert.equal(await picker.locator('option').count(),22)
+  assert.equal(await picker.locator('option').count(),22) // 14 supported + account sign-in + 7 pending
   const entry=fs.readFileSync(path.join(site,'index.html'),'utf8').match(/\/_app\/immutable\/entry\/app\.[\w-]+\.js/)?.[0]
   assert.ok(entry&&loaded.has(entry),'Browser booted from a different frontend')
   console.log('Loaded entry',entry)
@@ -122,7 +122,7 @@ async function main(){
   await p.getByText(/fixture.free/i).first().waitFor()
   if(guarded) await btn('+ Add Provider').click()
   const supported=await picker.locator('optgroup').first().locator('option').evaluateAll(els=>els.map(e=>e.value))
-  assert.deepEqual(supported, ['open_router','google','cloudflare',...(guarded?[]:['groq','sambanova','kilo','routeway','ollama','lmstudio','llamacpp'])])
+  assert.deepEqual(supported, ['open_router','google','cloudflare',...(guarded?[]:['groq','sambanova','kilo','routeway','clod','modelscope','nvidia_nim','cohere','ollama','lmstudio','llamacpp'])])
   if(guarded){
     await keyInput.fill('synthetic-ui-only')
     await p.locator('#providerNickname').fill('Temp')
