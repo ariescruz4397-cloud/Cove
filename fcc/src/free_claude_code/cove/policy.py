@@ -242,6 +242,42 @@ TESTED_4274 = frozenset({
 })
 
 
+# Candidate allowlist, verified 2026-12-26 against the connected provider catalogs,
+# Google's free input/output pricing and Cloudflare's Workers Free plan plus absence
+# of paid-plan requirements. These are NOT grandfathered routes: live pass + Add
+# is still mandatory. Keep distinct from TESTED_4274 and never admit paid routes.
+FREE_TIER_CANDIDATES_4274 = frozenset({
+    "gemini/gemini-2.5-flash-lite",
+    "gemini/gemini-3-flash-preview",
+    "gemini/gemini-3.1-flash-lite",
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.6-flash",
+    "gemini/gemini-3.8-flash",
+    "gemini/gemini-4-hydrogen",
+    "gemini/gemini-helium",
+    "cloudflare/@cf/aisingapore/gemma-sea-lion-v4-27b-it",
+    "cloudflare/@cf/cloudflare/clairic",
+    "cloudflare/@cf/cloudflare/clairic-flash",
+    "cloudflare/@cf/cloudflare/clef",
+    "cloudflare/@cf/cloudflare/clef-2",
+    "cloudflare/@cf/cloudflare/clef-flash",
+    "cloudflare/@cf/cloudflare/clef-omni",
+    "cloudflare/@cf/google/gemma-4-26b-a4b-it",
+    "cloudflare/@cf/ibm-granite/granite-4.0-h-micro",
+    "cloudflare/@cf/meta/llama-3.2-11b-vision-instruct",
+    "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "cloudflare/@cf/meta/llama-4-scout-17b-16e-instruct",
+    "cloudflare/@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "cloudflare/@cf/openai/gpt-oss-120b",
+    "cloudflare/@cf/openai/gpt-oss-20b",
+    "cloudflare/@cf/qwen/qwen2.5-coder-32b-instruct",
+    "cloudflare/@cf/qwen/qwen3.8-27b",
+    "cloudflare/@cf/swiss-ai/apertus-v1.5-8b",
+    "cloudflare/@cf/utter-project/eurollm-9b-it",
+    "cloudflare/@cf/zai-org/glm-4.7-flash",
+})
+
+
 # Preserve the four already deployed testing routes; newly discovered routes require
 # an exact successful live chat test and explicit profile addition.
 EXISTING_4274_ROUTES = TESTED_4274 | {"llamacpp/qwen3-4b-q4km"}
@@ -386,9 +422,9 @@ def evaluate_route(
             free = True
             free_basis = "existing-guarded-free-provider-relay" if is_custom_local else "local-loopback-openai-compatible"
 
-    if provider_id not in {"llamacpp", "open_router"} and ref not in TESTED_4274:
+    if provider_id not in {"llamacpp", "open_router"} and ref not in FREE_TIER_CANDIDATES_4274:
         free, free_basis = False, "none"
-        reason = "Outside the 4274 free testing allowlist."
+        reason = "Outside the verified 4274 free-tier candidate list."
 
     if not reason and free and not configured:
         reason = "Provider credentials/configuration are not present."

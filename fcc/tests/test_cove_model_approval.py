@@ -91,5 +91,28 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["results"][refs[1]]["category"], "transport")
         self.assertEqual(sum(bool(r["passed"]) for r in job["results"].values()),11)
 
+
+class CloudCandidateTests(unittest.TestCase):
+    def test_catalog_candidates_are_not_grandfathered(self):
+        settings = SimpleNamespace(
+            providers={},
+            custom_provider=lambda key: None)
+        st = SimpleNamespace(provider_state=lambda k: {"free_confirmed": True},
+                             test_results=lambda ref: {}, profiles=lambda: {})
+        with patch.object(policy, "provider_configured", return_value=True):
+            for ref in policy.FREE_TIER_CANDIDATES_4274:
+                el = policy.evaluate_route(settings, ref, store=st)
+                self.assertTrue(el.free, ref)
+                self.assertEqual(el.ready, ref in policy.EXISTING_4274_ROUTES, ref)
+                if ref not in policy.EXISTING_4274_ROUTES:
+                    self.assertEqual(el.state, "test_required")
+            for ref in ("gemini/gemini-4-carbon", "gemini/gemini-4-neon",
+                        "cloudflare/@cf/zai-org/glm-5.3",
+                        "cloudflare/@cf/moonshotai/kimi-k2.7-code"):
+                self.assertFalse(policy.evaluate_route(settings, ref, store=st).free, ref)
+            st.provider_state = lambda k: {"free_confirmed": False}
+            self.assertFalse(policy.evaluate_route(settings, "gemini/gemini-helium", store=st).free)
+            self.assertFalse(policy.evaluate_route(settings, "cloudflare/@cf/openai/gpt-oss-20b", store=st).free)
+
 if __name__ == "__main__":
     unittest.main()

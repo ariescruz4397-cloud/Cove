@@ -188,8 +188,8 @@ class CoveService:
 
     def _model_ids_for_provider(self, services: ApiServices, fcc_id: str) -> list[str]:
         ids: set[str] = set()
-        from .policy import TESTED_4274, openrouter_catalog_for
-        ids.update(ref.split("/",1)[1] for ref in TESTED_4274 if ref.startswith(fcc_id + "/"))
+        from .policy import FREE_TIER_CANDIDATES_4274, openrouter_catalog_for
+        ids.update(ref.split("/",1)[1] for ref in FREE_TIER_CANDIDATES_4274 if ref.startswith(fcc_id + "/"))
         if fcc_id == "open_router":
             ids.update(openrouter_catalog_for(self.settings_of(services), self.store))
         cached_fn = getattr(services.requests, "cached_model_ids", None)
