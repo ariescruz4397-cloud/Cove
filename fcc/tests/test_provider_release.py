@@ -353,3 +353,38 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         r=await meter.refresh_openrouter_key(self.settings, live_allowed=True,client_factory=lambda:NS(get=get))
         self.assertFalse(r['updated'])
         self.assertIsNone(meter._openrouter_key_info)
+
+    async def test_selector_only_choices_are_not_api_providers(self):
+        from free_claude_code.cove.free_provider_directory import PROVIDER_RESEARCH
+        self.assertEqual(len(PROVIDER_RESEARCH),11)
+        for name in ['auth:chatgpt', *('research:'+p[0] for p in PROVIDER_RESEARCH)]:
+            r=await self.send('connect',name,400,key=self.secret,freeConfirmed=True,noPaidFallbackConfirmed=True)
+            self.assertEqual(r['detail']['code'],'UNSUPPORTED_COVE_PROVIDER')
+        self.assertEqual(self.st.profiles(),{})
+        with patch.dict(os.environ,COVE_SUBSCRIPTION_ENABLED='false'):
+            info=(await self.client.get('subscription')).json()
+            self.assertFalse(info['enabled'] or info['connected'] or info['models'])
+            for op in ('connect','cancel','disconnect'):
+                self.assertEqual((await self.client.post('subscription/'+op,json={})).status_code,403)
+
+    async def test_manual_subscription_cannot_enter_free_combo(self):
+        from free_claude_code.cove.router import CoveModelRouter
+        from free_claude_code.application.errors import InvalidRequestError
+        from unittest.mock import PropertyMock
+        ref='openai/manual-test'
+        with patch.object(CoveService,'subscription_enabled',new_callable=PropertyMock,return_value=True), \
+             patch('free_claude_code.cove.service.saved_connection_state',return_value='connected'), \
+             patch.object(self.req,'cached_model_ids',return_value={'openai':['manual-test']}):
+            model,=self.c.subscription_rows(self.services)
+            self.assertTrue(model['subscription'] and model['ready'])
+            self.assertFalse(model['free'])
+            router=CoveModelRouter(self.settings,self.c)
+            pinned=router.resolve(model['profile'])
+            self.assertEqual(pinned.primary.provider_model_ref,ref)
+            self.assertFalse(pinned.fallbacks)
+            with self.assertRaises(InvalidRequestError):
+                router.resolve('cove:model:'+ref)
+            for target in (model['profile'],ref):
+                result=await self.client.post('routing/combos',json={'name':'manual','targets':[target]})
+                self.assertEqual(result.status_code,422)
+                self.assertFalse(self.st.get_combo('manual'))

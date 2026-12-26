@@ -50,10 +50,49 @@
 	let subscription: any = null;
 	let subscriptionBusy=false;
 	let subscriptionError='';
-	let subscriptionTimer: ReturnType<typeof setInterval> | null = null;
-	let confirmDisconnect=false;
-	async function loadSubscription(){ if(!isAdmin)return; try { subscription=await coveApi('/subscription'); if(subscription.state !== 'connecting' && subscriptionTimer){clearInterval(subscriptionTimer); subscriptionTimer=null; if(subscription.connected)await loadRoutingData();} } catch(e){subscriptionError=extractCoveErrorMessage(e);} }
-	async function subscriptionAction(action: string){ subscriptionBusy=true;subscriptionError='';try{subscription=await coveApi('/subscription/'+action,{method:'POST',body:{}}); if(subscriptionTimer){clearInterval(subscriptionTimer);subscriptionTimer=null;} if(action==='connect')subscriptionTimer=setInterval(loadSubscription,3000); else await loadRoutingData();confirmDisconnect=false;}catch(e){subscriptionError=extractCoveErrorMessage(e);}finally{subscriptionBusy=false;} }
+	let subscriptionTimer: ReturnType<typeof setTimeout> | null = null;
+	let confirmDisconnect = false;
+	let disposed = false;
+
+	function selectProvider(value: string) {
+		clearProviderKey();
+		connectProvider = value;
+		connectError = connectMessage = connectNickname = companionProvider = connectAccount = '';
+		verifyConnection = existingCloudflareAccount = noPaidFallbackConfirmed = freeConfirmed = false;
+		confirmDisconnect = false;
+		connectBaseUrl = localDefaultUrl(value);
+	}
+
+	async function loadSubscription() {
+		await subscriptionAction('status');
+	}
+
+	async function subscriptionAction(action: 'status' | 'connect' | 'cancel' | 'disconnect') {
+		if (disposed || !isAdmin || subscriptionBusy) return;
+		if (action !== 'status' && (!subscriptionSelected || subscription?.enabled !== true)) return;
+		if (action === 'disconnect' && (!confirmDisconnect || subscription.connected !== true)) return;
+		if (subscriptionTimer) clearTimeout(subscriptionTimer);
+		subscriptionBusy = true;
+		subscriptionError = '';
+		const wasConnected = subscription?.connected === true;
+		try {
+			const result = action === 'status'
+				? await coveApi('/subscription')
+				: await coveApi('/subscription/' + action, { method: 'POST', body: {} });
+			if (disposed) return;
+			subscription = result;
+			confirmDisconnect = false;
+			if (result?.enabled === true && result.state === 'connecting') {
+				subscriptionTimer = setTimeout(loadSubscription, 3000);
+			}
+			if (wasConnected !== (result?.connected === true)) await loadRoutingData();
+		} catch (err) {
+			if (action === 'status') subscription = null;
+			subscriptionError = extractCoveErrorMessage(err);
+		} finally {
+			subscriptionBusy = false;
+		}
+	}
 	let showAddProvider = false;
 	let existingCloudflareAccount = false;
 	let verifyConnection = false;
@@ -76,7 +115,8 @@
 	let comboSaving = false;
 
 	// Catalog state
-	let catalogConnection = 'open_router';
+	let catalogConnection = '';
+	let catalogRequest = 0;
 	let catalogSearch = '';
 	let catalogPage: any = null;
 	let catalogError = '';
@@ -84,15 +124,21 @@
 	let catalogTimer: ReturnType<typeof setTimeout> | null = null;
 
 	$: isAdmin = $user?.role === 'admin';
-	$: visibleConnections = connections.filter(p => !p.deleted && (p.configured || (!p.local && p.credentialPresent) || p.localEnabled || p.disconnected || p.onboardedAccount || p.state === 'restart_required'));
-	$: catalogOptions = connections.filter(p => p.configured);
+	// Loopback providers have default URLs even before the user saves a connection.
+	$: visibleConnections = connections.filter(p => !p.deleted && (
+		p.configured || p.localEnabled || p.onboardedAccount || p.canReconnect ||
+		p.state === 'restart_required' || (p.credentialPresent && !isLocalProvider(p.provider) && !p.local)
+	));
+	$: catalogOptions = visibleConnections.filter(p => p.configured && !p.disconnected);
 	$: managedConnections = connections.some(p => !p.deleted && String(p.provider).startsWith('custom_'));
 	$: remoteProvider = !isLocalProvider(connectProvider);
 	$: extraProvider = ['groq','sambanova','kilo','routeway'].includes(connectProvider);
 	$: providerNotice = connections.find(p => p.provider === connectProvider);
 	$: selectedResearch = researchProviders.find(p => connectProvider === 'research:' + p.name);
 	$: subscriptionSelected = connectProvider === 'auth:chatgpt';
-	$: readyModels = (routing?.models || []).filter((m: any) => m.ready);
+	$: readyModels = (routing?.models || []).filter((m: any) =>
+		m.ready && m.free === true && !m.subscription && m.provider !== 'openai_subscription'
+	);
 	$: selectedProfile = selectMode === 'chat' ? status?.selectedByMode?.chat : status?.selectedByMode?.code;
 
 	function localDefaultUrl(p: string): string {
@@ -118,8 +164,12 @@
 		quotaRows = quota?.quotas || (Array.isArray(quota) ? quota : []);
 		connections = pr?.providers || pr?.connections || rt?.connections || [];
 		researchProviders = pr?.researchProviders || [];
-		const connected = connections.filter(p => p.configured);
-		if (connected.length && !connected.some(p => p.provider === catalogConnection)) catalogConnection = connected[0].provider;
+		const connected = connections.filter(p => p.configured && !p.deleted && !p.disconnected);
+		if (!connected.some(p => p.provider === catalogConnection)) {
+			catalogConnection = connected[0]?.provider || '';
+			catalogPage = null;
+			catalogSearch = '';
+		}
 	}
 
 	async function selectRoute(profile: string) {
@@ -134,7 +184,7 @@
 	}
 
 	async function submitConnect() {
-		if (!isAdmin || !PROVIDER_OPTIONS.some(p => p.value === connectProvider) || (managedConnections && !['open_router', 'google', 'cloudflare'].includes(connectProvider))) return;
+		if (!isAdmin || connectBusy || providerMutationBusy || (extraProvider && !noPaidFallbackConfirmed) || !PROVIDER_OPTIONS.some(p => p.value === connectProvider) || (managedConnections && !['open_router', 'google', 'cloudflare'].includes(connectProvider))) return;
 		companionProvider = '';
 		connectError = '';
 		connectMessage = '';
@@ -172,10 +222,10 @@
 				connectMessage = parts.join(' ');
 			}
 			await loadRoutingData();
-			if (out.connection) catalogConnection = out.connection;
-			if (out.connection) loadCatalog(true).catch(() => {});
+			if (connections.some(p => p.provider === out.connection && p.configured && !p.deleted && !p.disconnected))
+				catalogConnection = out.connection;
+			await loadCatalog(true);
 			connectNickname = ''; freeConfirmed = false; noPaidFallbackConfirmed = false; verifyConnection = false; existingCloudflareAccount = false;
-			if (connectProvider === catalogConnection) loadCatalog(true).catch(() => {});
 		} catch (err) {
 			connectError = extractCoveErrorMessage(err);
 		} finally {
@@ -270,17 +320,31 @@
 	}
 
 	async function loadCatalog(silent = false) {
-		if (!silent) catalogBusy = true;
+		const request = ++catalogRequest;
+		if (catalogTimer) clearTimeout(catalogTimer);
+		catalogBusy = !silent;
+		catalogError = '';
+		if (!silent) catalogPage = null;
+		if (!catalogConnection) {
+			catalogBusy = false;
+			catalogPage = null;
+			return;
+		}
+		const connection = catalogConnection;
 		try {
-			const qs = new URLSearchParams({ connection: catalogConnection });
+			const qs = new URLSearchParams({ connection });
 			if (catalogSearch.trim()) qs.set('search', catalogSearch.trim());
-			catalogPage = await coveApi(`/routing/catalog?${qs.toString()}`);
-			catalogError = '';
+			const page = await coveApi(`/routing/catalog?${qs.toString()}`);
+			if (disposed || request !== catalogRequest || connection !== catalogConnection) return;
+			catalogPage = page;
 			if (catalogPage?.scan?.running) scheduleCatalogPoll();
 		} catch (err) {
-			catalogError = extractCoveErrorMessage(err);
+			if (request === catalogRequest) {
+				catalogPage = null;
+				catalogError = extractCoveErrorMessage(err);
+			}
 		} finally {
-			if (!silent) catalogBusy = false;
+			if (request === catalogRequest) catalogBusy = false;
 		}
 	}
 
@@ -338,7 +402,8 @@
 	});
 
 	onDestroy(() => {
-		if(subscriptionTimer)clearInterval(subscriptionTimer);
+		disposed = true;
+		if (subscriptionTimer) clearTimeout(subscriptionTimer);
 		if (catalogTimer) clearTimeout(catalogTimer);
 	});
 </script>
@@ -358,12 +423,12 @@
 			<div class="callout crit" role="alert">{error}</div>
 		{/if}
 
-		{#if subscription?.enabled && subscription.connected}
+		{#if subscription?.enabled === true && subscription.connected === true}
 			<section class="card">
 				<div class="spread"><h2>Connected accounts - ChatGPT</h2><span class="badge info">Subscription - manual selection only</span></div>
 				<p class="muted">{subscription.models?.length || 0} discovered subscription models. Never included in the free-model pool.</p>
 				{#if isAdmin}
-					<button class="btn" type="button" disabled={connectBusy || providerMutationBusy || subscriptionBusy} on:click={() => { clearProviderKey(); connectProvider = 'auth:chatgpt'; showAddProvider = true; connectError = ''; connectMessage = ''; confirmDisconnect = false; setTimeout(() => document.getElementById('providerSelect')?.scrollIntoView({block:'center'}), 0); }}>Manage account</button>
+					<button class="btn" type="button" disabled={connectBusy || providerMutationBusy || subscriptionBusy} on:click={() => { selectProvider('auth:chatgpt'); showAddProvider = true; setTimeout(() => document.getElementById('providerSelect')?.scrollIntoView({block:'center'}), 0); }}>Manage account</button>
 				{/if}
 			</section>
 		{/if}
@@ -371,7 +436,7 @@
 		<div class="grid cols-3">
 			{#each visibleConnections as p (p.provider)}
 				{@const quotaState = accountQuotaStatus(quotaRows, p.provider)}
-				{@const stateLabel = quotaState || statusLabel(p)}
+				{@const stateLabel = p.state === 'restart_required' ? 'Restart required' : p.disconnected ? 'Disconnected' : quotaState || statusLabel(p)}
 				<section class="card">
 					<div class="spread">
 						<strong>{displayProviderName(p.provider, p.name)}</strong>
@@ -472,18 +537,15 @@
 
 		<div class="grid cols-2">
 			<section class="card">
-				<div class="spread"><h2>{managedConnections ? "Provider accounts" : "Connect a provider"}</h2>{#if managedConnections && isAdmin}<button class="btn" type="button" on:click={() => {showAddProvider = !showAddProvider; connectProvider = "open_router"; connectError = ""; connectMessage = "";}}>{showAddProvider ? "Close" : "+ Add Provider"}</button>{/if}</div>
+				<div class="spread"><h2>{managedConnections ? "Provider accounts" : "Connect a provider"}</h2>{#if managedConnections && isAdmin}<button class="btn" type="button" disabled={connectBusy || providerMutationBusy || subscriptionBusy} on:click={() => {selectProvider('open_router'); showAddProvider = !showAddProvider;}}>{showAddProvider ? "Close" : "+ Add Provider"}</button>{/if}</div>
 				{#if managedConnections}
 					<p class="muted">Add separate named accounts using the existing guarded free relays. Account keys stay in native FCC credential storage. Other providers require a reviewed free-only relay.</p>
-					<ul class="list">
-						{#each visibleConnections.filter(p => p.configured) as account (account.provider)}
-							{@const accountStatus = accountQuotaStatus(quotaRows, account.provider)}
-							<li><span>{displayProviderName(account.provider,account.name)}</span><span class="badge {account.ready && !accountStatus ? 'ok' : 'warn'}">{accountStatus || (account.ready ? 'Ready' : 'Check status')}</span></li>
-						{/each}
-					</ul>
+
 				{/if}
 				{#if !managedConnections || showAddProvider}
-					<p class="muted">Keys are forwarded over the authenticated server connection and never returned to or stored in this page.</p>
+					{#if !subscriptionSelected && !selectedResearch && isAdmin}
+						<p class="muted">Cove stores credentials on the server. Only add accounts with billing disabled.</p>
+					{/if}
 				{#if !isAdmin}
 					<div class="callout warn">Connecting or disconnecting shared provider credentials is admin-only. Ask a Cove administrator to manage provider keys.</div>
 				{/if}
@@ -492,14 +554,9 @@
 						<label class="muted" for="providerSelect">Provider</label>
 						<select
 							id="providerSelect" disabled={connectBusy || providerMutationBusy}
-							bind:value={connectProvider}
+							value={connectProvider}
 							aria-label="Free provider"
-							on:change={() => {
-								connectError = ''; connectMessage = ''; connectNickname = ''; companionProvider = ''; noPaidFallbackConfirmed = false; freeConfirmed = false;
-                                clearProviderKey();
-                                connectAccount = ''; verifyConnection = false; existingCloudflareAccount = false;
-								connectBaseUrl = localDefaultUrl(connectProvider);
-							}}
+							on:change={(event) => selectProvider(event.currentTarget.value)}
 						>
 							<optgroup label="Available providers (API key or local endpoint)">
 							{#each (managedConnections ? PROVIDER_OPTIONS.filter(p => ["open_router","google","cloudflare"].includes(p.value)) : PROVIDER_OPTIONS) as opt (opt.value)}
@@ -518,7 +575,7 @@
 							{/if}
 						</select>
 					</div>
-					{#if !connectProvider.startsWith('research:') && !subscriptionSelected}
+					{#if isAdmin && !connectProvider.startsWith('research:') && !subscriptionSelected}
 					<div class="stack">
 						<label class="muted" for="providerKeyInput">{remoteProvider ? 'API key or token' : 'Local API key (optional for loopback)'}</label>
 						<input
@@ -536,7 +593,7 @@
 						<p class="muted">Uses FCC’s native ChatGPT / Codex device sign-in. Your existing ChatGPT plan limits apply. No Platform API key or paid API fallback. It is never included in the free-model pool.</p>
 						{#if subscriptionError}<div class="callout crit" role="alert">{subscriptionError}</div>{/if}
 						{#if !isAdmin}<p class="muted">A Cove administrator manages the connected subscription account.</p>
-						{:else if subscription?.enabled}
+						{:else if subscription?.enabled === true}
 							<div class="row"><span class="badge {subscription.connected?'ok':'warn'}">{subscription.connected?'Connected':subscription.state === 'connecting'?'Waiting for authorization':'Not connected'}</span>
 								{#if !subscription.connected && subscription.state !== 'connecting'}<button class="btn" type="button" disabled={subscriptionBusy} on:click={()=>subscriptionAction('connect')}>Connect ChatGPT</button>{/if}
 								<button class="btn quiet" type="button" disabled={subscriptionBusy} on:click={loadSubscription}>Check connection</button>
@@ -544,21 +601,24 @@
 								{#if subscription.connected && !confirmDisconnect}<button class="btn danger" type="button" on:click={()=>confirmDisconnect=true}>Disconnect</button>{/if}
 								{#if subscription.connected && confirmDisconnect}<button class="btn danger" type="button" disabled={subscriptionBusy} on:click={()=>subscriptionAction('disconnect')}>Confirm disconnect</button><button class="btn quiet" type="button" on:click={()=>confirmDisconnect=false}>Keep connected</button>{/if}
 							</div>
-							{#if subscription.verificationUrl && subscription.userCode}
+							{#if subscription.state === 'connecting' && subscription.verificationUrl === 'https://auth.openai.com/codex/device' && subscription.userCode}
 							<div class="callout"><p>Open OpenAI's device authorization page yourself and enter this one-time code:</p><strong class="big mono">{subscription.userCode}</strong><a class="btn" target="_blank" rel="noopener noreferrer" href={subscription.verificationUrl}>Open OpenAI sign-in</a><small class="muted">Sign in to your chosen ChatGPT account. Cove never asks for your password.</small></div>
 							{/if}
 							{#if subscription.message}<p class="muted">{subscription.message}</p>{/if}
 							{#if subscription.connected}<p class="muted">{subscription.models?.length || 0} discovered subscription models. Select a model marked ChatGPT subscription in Chat or Code. It will stay pinned to that model.</p>{/if}
-						{:else}<p class="muted">Subscription relay not enabled or status unavailable.</p>{/if}
+						{:else}
+							<p class="muted">Subscription relay not enabled or status unavailable.</p>
+							<button class="btn quiet" type="button" disabled={subscriptionBusy} on:click={loadSubscription}>Check connection</button>
+						{/if}
 					</div>
 				{:else if connectProvider.startsWith('research:')}
 					<div class="callout warn">
 						<strong>{selectedResearch?.name || 'Provider'} - Integration pending</strong>
 						<p>{selectedResearch?.reason || 'Provider information is temporarily unavailable.'}</p>
 						<p>This provider cannot receive API keys or route requests until its free-only integration is verified.</p>
-						{#if selectedResearch?.url}<a class="btn quiet" href={selectedResearch.url} target="_blank" rel="noopener noreferrer">Official docs</a>{/if}
+						{#if selectedResearch?.url?.startsWith('https://')}<a class="btn quiet" href={selectedResearch.url} target="_blank" rel="noopener noreferrer">Official docs</a>{/if}
 					</div>
-				{:else}
+				{:else if isAdmin}
 
 				{#if managedConnections}<div class="stack"><label for="providerNickname">Account nickname</label><input id="providerNickname" bind:value={connectNickname} maxlength="40" placeholder="e.g. Home Lab / second account" /><small class="muted">Use a short name, not your email or API key.</small></div>{/if}
 				{#if managedConnections && connectProvider === "cloudflare"}<label class="row"><input type="checkbox" bind:checked={existingCloudflareAccount}/><span>This token belongs to the existing guarded Workers AI account. A different account ID requires a separate guard.</span></label>{/if}
@@ -659,11 +719,12 @@
 			</section>
 		</div>
 
+		{#if catalogOptions.length}
 		<section class="card">
 			<h2>Free model catalog {catalogPage ? `· ${displayProviderName(catalogPage.connection)}` : ''}</h2>
 			<div class="row">
 				<select bind:value={catalogConnection} aria-label="Catalog provider" on:change={() => loadCatalog()} style="max-width:260px">
-					{#if catalogOptions.length}{#each catalogOptions as p (p.provider)}<option value={p.provider}>{displayProviderName(p.provider,p.name)}</option>{/each}{:else}{#each PROVIDER_OPTIONS as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}{/if}
+					{#each catalogOptions as p (p.provider)}<option value={p.provider}>{displayProviderName(p.provider,p.name)}</option>{/each}
 				</select>
 				<input
 					type="search"
@@ -736,6 +797,7 @@
 				<p class="muted">{catalogBusy ? 'Loading free catalog…' : 'No free models match this search, or provider has no configured models yet.'}</p>
 			{/if}
 		</section>
+		{/if}
 	{/if}
 </CoveShell>
 
