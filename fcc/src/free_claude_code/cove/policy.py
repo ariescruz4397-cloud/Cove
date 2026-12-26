@@ -14,6 +14,7 @@ from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.model_capabilities import ModelInputModality
 from .guarded_accounts import CUSTOM_ID, admitted_account
+from .openrouter_catalog import OFFICIAL_BASE_URL, verified_openrouter_models
 
 # Cove public provider key -> FCC provider id.
 PUBLIC_TO_FCC_PROVIDER: dict[str, str] = {
@@ -239,6 +240,19 @@ TESTED_4274 = frozenset({
 })
 
 
+def openrouter_catalog_for(settings: Settings, store) -> dict[str, bool]:
+    """Admit only a confirmed native OpenRouter connection to its official endpoint."""
+    ps = settings.providers.get("open_router")
+    if ps is None or not provider_configured(settings, "open_router"):
+        return {}
+    if not store.provider_state("open_router").get("free_confirmed"):
+        return {}
+    base = str(ps.base_url or OFFICIAL_BASE_URL).rstrip("/")
+    if base != OFFICIAL_BASE_URL:
+        return {}
+    return verified_openrouter_models()
+
+
 def evaluate_route(
     settings: Settings,
     ref: str,
@@ -292,13 +306,13 @@ def evaluate_route(
     free_basis = "none"
     reason = ""
     if provider_id == "open_router":
-        verified = store.free_verified_entry(ref)
-        if model_id.casefold().endswith(":free"):
-            free, free_basis = True, "openrouter-model-id-free-suffix"
-        elif verified is not None and verified.get("basis") == "openrouter-pricing-zero":
-            free, free_basis = True, "openrouter-provider-reported-zero-pricing"
+        verified = openrouter_catalog_for(settings, store) if model_id.endswith(":free") else {}
+        if model_id in verified:
+            free, free_basis = True, "openrouter-live-zero-price-free-variant"
+            capabilities["code"] = capabilities["code"] and verified[model_id]
+            cap_source = "openrouter-live-model-metadata"
         else:
-            reason = "OpenRouter model is neither ':free' nor verified $0 prompt/completion pricing."
+            reason = "OpenRouter requires an official confirmed free connection and a current zero-price :free text model."
     elif provider_id == "gemini":
         if bool(provider_state.get("free_confirmed")):
             free, free_basis = True, "google-ai-studio-free-tier-user-confirmed"
@@ -336,7 +350,7 @@ def evaluate_route(
             free = True
             free_basis = "existing-guarded-free-provider-relay" if is_custom_local else "local-loopback-openai-compatible"
 
-    if provider_id != "llamacpp" and ref not in TESTED_4274:
+    if provider_id not in {"llamacpp", "open_router"} and ref not in TESTED_4274:
         free, free_basis = False, "none"
         reason = "Outside the 4274 free testing allowlist."
 
