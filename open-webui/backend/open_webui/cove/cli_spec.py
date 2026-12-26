@@ -13,6 +13,7 @@ This module NEVER impersonates the official CLIs:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 # Verified against npm registry metadata (read-only `npm view` on 2026-12-24).
@@ -291,13 +292,45 @@ def build_antigravity_argv(cli_bin: str, route_model: str, prompt: str) -> list[
             antigravity_model_label(route_model), "-p", prompt]
 
 
+def _extract_tool_detail(obj: dict[str, Any], keys: tuple[str, ...], limit: int = 200) -> str:
+    """Reusable safe tool-detail extractor across all coding engines."""
+    for key in keys:
+        val = obj.get(key)
+        if val:
+            return str(val)[:limit]
+    return ""
+
+
+def _sanitize_usage(raw: Any) -> dict[str, int]:
+    """Extract only safe integer token counters from provider usage metadata."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key in ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens", "prompt_tokens", "completion_tokens"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = val
+    details = raw.get("output_tokens_details")
+    if isinstance(details, dict):
+        rt = details.get("reasoning_tokens")
+        if isinstance(rt, int) and not isinstance(rt, bool) and rt >= 0 and "reasoning_tokens" not in out:
+            out["reasoning_tokens"] = rt
+    return out
+
+
 def classify_failure_text(text: str, http_status: int | None = None) -> tuple[str, str]:
     """Map error text/status to (failure_kind, code) without conflating quota with model defects."""
     t = (text or "").lower()
-    if http_status == 429 or any(k in t for k in ("rate_limit", "rate limit", "429", "quota", "overloaded_error", "usage limit", "too many requests")):
+    if http_status == 429 or re.search(r"\b429\b", t) or any(k in t for k in (
+        "rate_limit", "rate limit", "quota", "overloaded_error",
+        "usage limit", "too many requests", "insufficient credit", "insufficient credits",
+        "credit limit", "credits exhausted", "out of credits",
+    )):
         return "quota", "CLI_QUOTA_OR_RATE_LIMIT"
-    if http_status in (401, 403) or any(k in t for k in ("unauthorized", "forbidden", "invalid api key", "authentication", "401", "403")):
+    if http_status in (401, 403) or re.search(r"\b(401|403)\b", t) or any(k in t for k in ("unauthorized", "forbidden", "invalid api key", "authentication")):
         return "auth", "CLI_AUTH_FAILED"
+    if any(k in t for k in ("max_output_tokens", "output token limit", "maximum output tokens", "finish_reason\":\"length", "incomplete_details")):
+        return "token_limit", "CLI_OUTPUT_TOKEN_LIMIT"
     if http_status in (400, 404, 422) and any(k in t for k in ("model", "not found", "unsupported", "eligib")):
         return "eligibility", "CLI_MODEL_ROUTE_REJECTED"
     if any(k in t for k in ("network", "econnreset", "enetworkunreachable", "etimedout", "socket", "connection reset", "connection closed", "timed out", "upstream_error")):
@@ -348,7 +381,7 @@ def parse_claude_line(line: str) -> list[dict[str, Any]]:
                     inp = block.get("input")
                     detail = ""
                     if isinstance(inp, dict):
-                        detail = str(inp.get("file_path") or inp.get("path") or inp.get("command") or json.dumps(inp, ensure_ascii=False))[:200]
+                        detail = _extract_tool_detail(inp, ("file_path", "path", "command")) or json.dumps(inp, ensure_ascii=False)[:200]
                     out.append({
                         "type": "tool",
                         "name": str(block.get("name") or "tool"),
@@ -444,7 +477,10 @@ def parse_codex_line(line: str) -> list[dict[str, Any]]:
             })
         elif itype in ("file_change", "file_changes", "patch_apply"):
             changes = item.get("changes") or []
-            detail = ", ".join(str(c.get("path")) for c in changes if isinstance(c, dict) and c.get("path"))[:200]
+            paths = [str(c.get("path") or c.get("file_path")) for c in changes if isinstance(c, dict) and (c.get("path") or c.get("file_path"))]
+            if not paths and (item.get("path") or item.get("file_path")):
+                paths = [str(item.get("path") or item.get("file_path"))]
+            detail = ", ".join(paths)[:200]
             out.append({
                 "type": "tool",
                 "name": str(itype),
@@ -455,7 +491,46 @@ def parse_codex_line(line: str) -> list[dict[str, Any]]:
             })
         return out
     if t == "turn.completed":
+        usage = _sanitize_usage(obj.get("usage"))
+        incomplete = obj.get("incomplete_details")
+        if isinstance(incomplete, dict) and incomplete.get("reason") == "max_output_tokens":
+            return [{
+                "type": "cli_error",
+                "ok": False,
+                "message": "Codex stopped at the model's output token limit (max_output_tokens) before completing the turn. Try a model with a higher output budget or a shorter request.",
+                "code": "CLI_OUTPUT_TOKEN_LIMIT",
+                "failure_kind": "token_limit",
+                "subtype": "turn.incomplete",
+                "incomplete_reason": "max_output_tokens",
+                "usage": usage,
+                "models": [],
+            }]
         return [{"type": "turn_complete", "usage": obj.get("usage") if isinstance(obj.get("usage"), dict) else {}}]
+    if t in ("turn.incomplete", "response.incomplete"):
+        resp = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+        details = resp.get("incomplete_details") if isinstance(resp.get("incomplete_details"), dict) else {}
+        reason = str(details.get("reason") or obj.get("reason") or "incomplete")
+        usage = _sanitize_usage(resp.get("usage") or obj.get("usage"))
+        if reason == "max_output_tokens":
+            msg = "Codex stopped at the model's output token limit (max_output_tokens) before finishing file writes. Try a model with a larger output limit or break the task into smaller steps."
+            kind, code = "token_limit", "CLI_OUTPUT_TOKEN_LIMIT"
+        elif reason == "content_filter":
+            msg = "Codex stopped because the provider applied a content filter before finishing."
+            kind, code = "model_defect", "CLI_CONTENT_FILTER"
+        else:
+            msg = f"Codex turn ended incomplete ({reason})."
+            kind, code = classify_failure_text(msg)
+        return [{
+            "type": "cli_error",
+            "ok": False,
+            "message": msg[:4000],
+            "code": code,
+            "failure_kind": kind,
+            "subtype": str(t),
+            "incomplete_reason": reason,
+            "usage": usage,
+            "models": [],
+        }]
     if t in ("turn.failed", "error"):
         err = obj.get("error")
         if isinstance(err, dict):
@@ -492,7 +567,7 @@ def parse_opencode_line(line: str) -> list[dict[str, Any]]:
     if t == "tool_use":
         state = p.get("state") or {}; inp = state.get("input") or {}
         if not isinstance(inp, dict): inp = {}
-        detail = str(inp.get("path") or inp.get("filePath") or inp.get("command") or "")[:200]
+        detail = _extract_tool_detail(inp, ("path", "filePath", "command"))
         status = str(state.get("status") or "started")
         return [{"type": "tool", "name": str(p.get("tool") or "tool"), "detail": detail,
                  "tool_id": p.get("id") or p.get("partID"), "failed": status in ("error", "failed"),
@@ -528,7 +603,7 @@ def parse_antigravity_line(line: str) -> list[dict[str, Any]]:
             if not isinstance(args, dict): args = {}
             state = str(step.get("state") or "")
             out.append({"type": "tool", "name": str(step.get("tool_name") or info.get("name") or "tool"),
-                "detail": str(args.get("Path") or args.get("CommandLine") or args.get("Command") or args.get("TargetFile") or "")[:200],
+                "detail": _extract_tool_detail(args, ("Path", "CommandLine", "Command", "TargetFile")),
                 "tool_id": str(step.get("step_index")), "failed": state == "ERROR",
                 "status": "failed" if state == "ERROR" else "done" if state == "DONE" else "started"})
         return out
@@ -585,7 +660,7 @@ def normalize_cli_events(engine: str, events: list[dict[str, Any]], *, model_req
             tid = str(ev.get("tool_id") or "")
             if tid and tid in tool_index:
                 prev = tool_index[tid]
-                if prev.get("status") == "started" and ev.get("status") in ("done", "completed", "failed"):
+                if prev.get("status") in ("started", "in_progress") and ev.get("status") in ("done", "completed", "failed"):
                     prev["status"] = ev["status"]
                     if ev.get("failed"):
                         prev["failed"] = True
@@ -611,6 +686,17 @@ def normalize_cli_events(engine: str, events: list[dict[str, Any]], *, model_req
     served_model = (cli_result.get("model") if cli_result else None) or (models_used[0] if models_used else model_requested)
 
     if cli_error is None and (engine not in ("opencode", "antigravity") or returncode == 0) and (cli_result is not None or (engine in ("codex", "opencode") and returncode == 0 and saw_turn_complete)):
+        if engine == "codex" and cli_result is None and not live_text.strip() and not tools:
+            return {
+                "ok": False,
+                "message": "Codex exited cleanly after turn.completed without producing any message or tool activity (possible empty/truncated upstream response).",
+                "failure_kind": "token_limit",
+                "code": "CLI_EMPTY_TURN",
+                "text_so_far": live_text,
+                "tools": tools,
+                "served_model": None,
+                "cli_version": meta.get("cli_version"),
+            }
         return {
             "ok": True,
             "text": (cli_result.get("text") if cli_result and cli_result.get("text") else live_text),
@@ -635,7 +721,7 @@ def normalize_cli_events(engine: str, events: list[dict[str, Any]], *, model_req
         kind = "transport" if kind == "model_defect" and returncode not in (1,) else kind
         code = "CLI_EXIT_NONZERO" if kind == "transport" else code
 
-    return {
+    err_out: dict[str, Any] = {
         "ok": False,
         "message": message,
         "failure_kind": kind,
@@ -645,3 +731,10 @@ def normalize_cli_events(engine: str, events: list[dict[str, Any]], *, model_req
         "served_model": served_model if cli_error and cli_error.get("models") else None,
         "cli_version": meta.get("cli_version"),
     }
+    if cli_error:
+        if cli_error.get("incomplete_reason"):
+            err_out["incomplete_reason"] = str(cli_error["incomplete_reason"])[:64]
+        sanitized_usage = _sanitize_usage(cli_error.get("usage") or meta.get("usage"))
+        if sanitized_usage:
+            err_out["usage"] = sanitized_usage
+    return err_out

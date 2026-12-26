@@ -158,8 +158,8 @@
 	{:else if !chats.length}
 		<section class="card">
 			<h2>Projects</h2>
-			<p class="muted">No Code builds yet. Choose Claude Code or Codex in your Cove conversation to create a project.</p>
-			<a class="btn" href="/?coveEngine=claude">New build</a>
+			<p class="muted">No Code builds yet. Choose Claude Code, Codex, OpenCode or Antigravity in your Cove conversation to create a project.</p>
+			<a class="btn" href="/?coveEngine=code">New build</a>
 		</section>
 	{:else}
 		<div class="grid cols-2">
@@ -167,10 +167,10 @@
 				<h2>Workspace files</h2>
 				{#if projectId}
 					<a class="btn" href={'/?coveProject=' + encodeURIComponent(projectId) + '&coveEngine=' + (isCodeEngine(chat?.engine) ? chat.engine : 'claude')}>Open in Cove</a>
-                    <button class="btn quiet" type="button" style="color:#ef8888" disabled={chat?.busy || deleting} on:click={() => deleteTarget = { id: projectId!, title: chat?.title || 'Untitled project' }}>Delete project</button>
+                    <button class="btn danger" type="button" disabled={chat?.busy || deleting} on:click={() => deleteTarget = { id: projectId!, title: chat?.title || 'Untitled project' }}>Delete project</button>
                     {#if deleteTarget}
                         <div class="callout crit" role="alert">Delete <strong>{deleteTarget.title}</strong> and its saved files and checkpoints? A private recovery copy stays on MacNAS.</div>
-                        <div class="row"><button class="btn quiet" type="button" disabled={deleting} on:click={() => deleteTarget = null}>Cancel</button><button class="btn" style="background:#a73333;color:white" type="button" disabled={deleting || chat?.busy} on:click={deleteProject}>{deleting ? 'Deleting…' : 'Confirm delete'}</button></div>
+                        <div class="row"><button class="btn quiet" type="button" disabled={deleting} on:click={() => deleteTarget = null}>Cancel</button><button class="btn danger" type="button" disabled={deleting || chat?.busy} on:click={deleteProject}>{deleting ? 'Deleting…' : 'Confirm delete'}</button></div>
                     {/if}
 				{/if}
 				<div class="row">

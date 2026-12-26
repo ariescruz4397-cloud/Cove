@@ -7,6 +7,7 @@ Never estimates limits or reset times. Explicitly reports 'dashboard-only',
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 import json
+import os
 from pathlib import Path
 import math
 from email.utils import parsedate_to_datetime
@@ -132,7 +133,17 @@ def parse_rate_headers(
     }
 
 
-READINGS_PATH=Path("/opt/cove-integrated-staging-20261224/quota-readings.json")
+def configured_readings_path() -> Path | None:
+    """Return the explicitly configured quota readings path, or None.
+
+    Avoids silently reading another deployment's file in isolated staging instances.
+    """
+    raw = os.environ.get("COVE_QUOTA_READINGS_PATH", "").strip()
+    return Path(raw) if raw else None
+
+
+READINGS_PATH = configured_readings_path()
+
 
 def numeric_quota(used, limit, remaining=None):
     def number(value):
@@ -144,11 +155,14 @@ def numeric_quota(used, limit, remaining=None):
         return None
     return {"used":used,"limit":limit,"remaining":expected}
 
-def read_published_quota(provider, path=READINGS_PATH):
+def read_published_quota(provider, path=None):
+    target = path if path is not None else configured_readings_path()
+    if target is None:
+        return None
     try:
-        if not path.is_file() or path.is_symlink() or path.stat().st_size > 131072:
+        if not target.is_file() or target.is_symlink() or target.stat().st_size > 131072:
             return None
-        root=json.loads(path.read_text())
+        root=json.loads(target.read_text(encoding="utf-8"))
         record=root.get(provider)
         if not isinstance(record,dict) or record.get("source") not in ("openrouter-key-daily","cloudflare-workers-ai-analytics"):
             return None
@@ -160,8 +174,15 @@ def read_published_quota(provider, path=READINGS_PATH):
         unit=record.get("unit")
         if nums is None or unit not in ("requests/day","neurons/day"):
             return None
-        return {**nums,"unit":unit,"source":record["source"],"fetchedAt":stamp.isoformat(),"resetAt":record.get("resetAt"),
-                "stale":age>600 or (record.get("resetAt") and datetime.fromisoformat(record["resetAt"].replace("Z","+00:00"))<=datetime.now(UTC)),"kind":"provider_meter","availability":"reported"}
+        reset_at = record.get("resetAt")
+        reset_passed = False
+        if isinstance(reset_at, str) and reset_at.strip():
+            try:
+                reset_passed = datetime.fromisoformat(reset_at.replace("Z", "+00:00")) <= datetime.now(UTC)
+            except ValueError:
+                reset_passed = False
+        return {**nums,"unit":unit,"source":record["source"],"fetchedAt":stamp.isoformat(),"resetAt":reset_at,
+                "stale":bool(age>600 or reset_passed),"kind":"provider_meter","availability":"reported"}
     except (OSError,ValueError,TypeError,AttributeError):
         return None
 

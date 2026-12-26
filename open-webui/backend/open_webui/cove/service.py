@@ -223,7 +223,7 @@ class CoveOrchestrator:
         prompt_text = current_prompt
         if uploads:
             refs = ', '.join(uploads)
-            prompt_text += f'\n\n[Attached files saved in workspace at: {refs}. Use read_file or run_python to inspect them when needed.]'
+            prompt_text += f'\n\n[Attached files saved in workspace at: {refs}. Inspect them inside the workspace when needed.]'
         history.append({'role': 'user', 'content': prompt_text})
         return history
 
@@ -239,6 +239,7 @@ class CoveOrchestrator:
         uploads: list[dict[str, Any]] | None = None,
         operation_id: str | None = None,
         mode: str | None = None,
+        retry_key: str | None = None,
     ) -> dict[str, Any]:
         engine = (engine or '').strip()
         if engine not in COVE_ENGINES:
@@ -252,6 +253,11 @@ class CoveOrchestrator:
         route_model = normalize_route_model(model, profile)
         if not route_model:
             raise CoveServiceError(422, 'MODEL_REQUIRED', 'Select an explicit free model or free-only combo before sending.')
+
+        if mode == 'code' and engine == 'chat':
+            raise CoveServiceError(422, 'CODE_ENGINE_REQUIRED', 'Select a coding engine.')
+        if engine != 'chat' and not route_model.startswith(('cove:model:', 'cove:combo:')):
+            raise CoveServiceError(422, 'FREE_ROUTE_REQUIRED', 'Choose an eligible free Code route.')
 
         # Validate engine/model pairing via real FCC policy before spawning anything.
         verdict = await self.adapter.validate_route(engine, route_model)
@@ -310,10 +316,13 @@ class CoveOrchestrator:
                 return {'chat': dup_view, 'job': existing_op.get('job_id'), 'duplicate': True, 'operation_id': operation_id}
 
         # Resolve or create owned project.
+        created_new_project = False
         if project_id:
             existing = self.store.get_project(user.id, project_id)
             if existing is None:
                 raise CoveServiceError(404, 'PROJECT_NOT_FOUND', 'Project or conversation not found.')
+            if retry_key and existing.get('retryKey') != retry_key:
+                raise CoveServiceError(409, 'RETRY_KEY_MISMATCH', 'This attempt has already been resumed. Reload the project.')
             pid = project_id
         else:
             created_p = self.store.create_project(
@@ -324,6 +333,7 @@ class CoveOrchestrator:
                 profile=route_model,
             )
             pid = created_p['id']
+            created_new_project = True
 
         # Per-project concurrency lock: never run two jobs on one workspace simultaneously.
         active_jid = self._project_busy.get(pid)
@@ -355,17 +365,23 @@ class CoveOrchestrator:
         try:
             saved_uploads = self.store.save_uploads(user.id, pid, uploads or [])
         except ValueError as exc:
+            if created_new_project and mode == 'code':
+                try:
+                    self.store.delete_project(user.id, pid)
+                except Exception:
+                    pass
             raise CoveServiceError(422, 'UPLOAD_REJECTED', str(exc)) from None
 
         # Save original snapshot before the first build mutates workspace.
         if mode == 'code':
             self.store.save_original_snapshot(user.id, pid)
 
-        self.store.append_message(
-            user.id,
-            pid,
-            {'role': 'user', 'text': prompt, 'uploads': saved_uploads or None, 'engine': engine},
-        )
+        if not retry_key:
+            self.store.append_message(
+                user.id,
+                pid,
+                {'role': 'user', 'text': prompt, 'uploads': saved_uploads or None, 'engine': engine},
+            )
 
         workspace = self.store.workspace_dir(user.id, pid)
         spec = {
@@ -421,7 +437,12 @@ class CoveOrchestrator:
     def _build_cli_prompt(self, owner_id: str, pid: str, current_prompt: str, uploads: list[str]) -> str:
         project = self.store.get_project(owner_id, pid) or {}
         prior = [m for m in (project.get('messages') or []) if m.get('role') in ('user', 'assistant') and m.get('text')]
-        # Drop just-appended current user turn
+        # On Resume the task is already in history. Keep earlier progress but
+        # supply the task only once, as the current instruction.
+        if '\n\n[Resume from the current saved workspace checkpoint.' in current_prompt:
+            original = current_prompt.split('\n\n[Resume from the current saved workspace checkpoint.', 1)[0]
+            prior = [m for m in prior if not (m['role'] == 'user' and
+                     m['text'].split('\n\n[Resume from the current saved workspace checkpoint.', 1)[0] == original)]
         if prior and prior[-1].get('role') == 'user' and prior[-1].get('text') == current_prompt:
             prior = prior[:-1]
         ctx_lines = []
@@ -626,6 +647,7 @@ class CoveOrchestrator:
                 cp_rev = cp['summary']['rev']
                 if js.kind == 'code':
                     validation = static_preview_check(self.store, uid, pid, self.store.workspace_dir(uid, pid))
+                code_status = ('saved' if has_html else 'saved_no_html') if cp['summary']['fileCount'] else 'no_files'
                 self.store.append_message(uid, pid, {
                     'role': 'assistant',
                     'text': js.final.get('text') or '',
@@ -633,7 +655,7 @@ class CoveOrchestrator:
                     'modelRequested': js.model,
                     'engine': js.engine,
                     'tools': js.final.get('tools') or js.live_tools or None,
-                    'codeStatus': ('saved' if has_html else 'saved_no_html') if js.kind == 'code' else None,
+                    'codeStatus': code_status if js.kind == 'code' else None,
                     'validation': validation if js.kind == 'code' else None,
                     'handoffs': js.final.get('handoffs') or None,
                     'executionMode': js.final.get('executionMode'),
@@ -650,11 +672,13 @@ class CoveOrchestrator:
                 js.status = 'stopped'
                 cp = self.store.save_checkpoint(uid, pid, 'stopped-checkpoint', extra={'engine': js.engine, 'model': js.model})
                 cp_rev = cp['summary']['rev']
-                msg = f'Stopped by user. Partial workspace files were preserved in checkpoint {cp_rev}.'
+                msg = (f'Stopped by user. Partial workspace files were preserved in checkpoint {cp_rev}.'
+                       if cp['summary']['fileCount'] else 'Stopped by user before any workspace files were saved.')
                 self.store.append_message(uid, pid, {
                     'role': 'assistant',
                     'text': msg,
-                    'model': js.model,
+                    'model': None,
+                    'modelRequested': js.model,
                     'engine': js.engine,
                     'tools': js.live_tools or None,
                     'codeStatus': 'stopped' if js.kind == 'code' else None,
@@ -663,7 +687,7 @@ class CoveOrchestrator:
                 self.store.update_project(uid, pid, {
                     'busy': False,
                     'pendingPreview': False,
-                    'handoff': {'nonce': uuid4().hex[:12], 'rev': cp_rev, 'reason': 'stopped'},
+                    'handoff': {'nonce': uuid4().hex[:12], 'rev': cp_rev, 'reason': 'stopped'} if cp['summary']['fileCount'] else None,
                     'retryKey': uuid4().hex[:16],
                 })
             else:
@@ -680,7 +704,8 @@ class CoveOrchestrator:
                     'text': err.get('text_so_far') or '',
                     'error': message,
                     'failureKind': kind,
-                    'model': err.get('served_model') or js.model,
+                    'model': None,
+                    'modelRequested': js.model,
                     'engine': js.engine,
                     'tools': tools or None,
                     'attemptedModels': err.get('attempted_models') or None,
@@ -692,7 +717,7 @@ class CoveOrchestrator:
                 self.store.update_project(uid, pid, {
                     'busy': False,
                     'pendingPreview': False,
-                    'handoff': {'nonce': nonce, 'rev': cp_rev, 'reason': kind},
+                    'handoff': {'nonce': nonce, 'rev': cp_rev, 'reason': kind} if cp['summary']['fileCount'] else None,
                     'retryKey': uuid4().hex[:16],
                 })
 
@@ -701,12 +726,22 @@ class CoveOrchestrator:
                 'finished_at': utc_now_iso(),
                 'checkpoint_rev': cp_rev,
             })
+            self._prune_finished_jobs()
             js.publish({'type': 'end', 'status': js.status, 'projectId': pid, 'job': js.job_id})
             for q in list(js.queues):
                 try:
                     q.put_nowait(None)
                 except asyncio.QueueFull:
                     pass
+
+    def _prune_finished_jobs(self, max_finished: int = 64) -> None:
+        finished = [jid for jid, st in self._jobs.items() if st.status != 'running']
+        excess = len(finished) - max_finished
+        if excess > 0:
+            for jid in finished[:excess]:
+                self._jobs.pop(jid, None)
+                if hasattr(self, '_tasks'):
+                    self._tasks.pop(jid, None)
 
     def get_job_state(self, user_id: str, job_id: str) -> JobState | None:
         js = self._jobs.get(job_id)
@@ -764,6 +799,14 @@ class CoveOrchestrator:
         if project.get('busy'):
             raise CoveServiceError(409, 'PROJECT_BUSY', 'This project is already running a job.')
 
+        revision = (project.get('handoff') or {}).get('rev')
+        if resume_from_checkpoint and revision and project.get('mode') == 'code':
+            try:
+                self.store.recover_missing_files(user.id, project_id, revision)
+            except (ValueError, OSError, KeyError, TypeError):
+                raise CoveServiceError(409, 'CHECKPOINT_UNAVAILABLE',
+                    'The checkpoint could not be verified. No new worker started. Review saved files before retrying.') from None
+
         chosen_engine = (engine or project.get('engine') or 'chat').strip()
         # Explicit retry selections take precedence over the previous failed route.
         # The UI sends profile, not model; only reuse the saved route when
@@ -785,6 +828,7 @@ class CoveOrchestrator:
             project_id=project_id,
             operation_id=operation_id,
             mode=project.get('mode'),
+            retry_key=project.get('retryKey') if project.get('mode') == 'code' else None,
         )
 
     async def stream_job(self, user_id: str, job_id: str, timeout_seconds: float = 600.0) -> AsyncIterator[str]:
@@ -792,7 +836,8 @@ class CoveOrchestrator:
         if js is None:
             raise CoveServiceError(404, 'JOB_NOT_FOUND', 'Job not found.')
         index = 0
-        last_activity = asyncio.get_event_loop().time()
+        started_at = asyncio.get_event_loop().time()
+        last_activity = started_at
         while True:
             while index < len(js.events):
                 ev = js.events[index]
@@ -808,6 +853,7 @@ class CoveOrchestrator:
             if now - last_activity > 15.0:
                 last_activity = now
                 yield ': keepalive\n\n'
-            if timeout_seconds and (now - (last_activity if js.status != 'running' else now)) > timeout_seconds:
+            if timeout_seconds and (now - started_at) > timeout_seconds:
+                yield f'data: {json.dumps({"type": "end", "status": "timeout", "job": job_id}, ensure_ascii=False)}\n\n'
                 return
             await asyncio.sleep(0.25)

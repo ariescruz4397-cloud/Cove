@@ -8,8 +8,6 @@
 	import {
 		coveApi,
 		coveApiText,
-		COVE_API_BASE,
-		coveAuthHeaders,
 		displayModelName,
 		friendlyCoveText,
 		coveFailureSummary,
@@ -28,7 +26,33 @@
 	let profiles: CoveRouteOption[] = [];
 	export let engine: CoveCodeEngine = 'claude';
 	export let onBusyChange: (busy: boolean) => void = () => {};
-	let profileEngine: CoveCodeEngine | '' = '';
+	export let onEngineChange: (value: CoveCodeEngine) => void = () => {};
+    function preferenceKey(eng: CoveCodeEngine, project = current?.id || '') {
+        return 'cove.route.v2:' + JSON.stringify([$user?.id, project, eng]);
+    }
+    function preference(key: string) {
+        try { return $user?.id ? localStorage.getItem(key) : null; } catch { return null; }
+    }
+    function rememberRoute(value: string) {
+        if (!$user?.id || !matchingProfile(value)) return;
+        try {
+            localStorage.setItem(preferenceKey(engine), value);
+            localStorage.setItem(preferenceKey(engine, ''), value);
+        } catch { /* Keep working in memory. */ }
+    }
+    function chooseEngine(value: string) {
+        if (!isCodeEngine(value) || busy || projectOpening || !status?.engines?.[value]?.available) return;
+        engine = value;
+        try { if ($user?.id) localStorage.setItem('cove.engine.v2:' + $user.id, value); } catch {}
+        onEngineChange(value);
+        selectRoutes(value, preference(preferenceKey(value)) ?? preference(preferenceKey(value, '')) ?? profile);
+    }
+    function selectRoutes(value: CoveCodeEngine, requested?: string) {
+        profiles = optionsForEngine(routing, status, value);
+        // A stale explicit pin must never become an automatic combo.
+        profile = requested ? matchingProfile(requested) :
+            matchingProfile(status?.selectedByMode?.code) || profiles.find(p => p.provider === 'Automatic routing')?.profile || profiles[0]?.profile || '';
+    }
 	export let embeddedMode = false;
 	export let initialProject = '';
 	export let onProjectChange: (project: string) => void = () => {};
@@ -99,7 +123,6 @@
 	$: htmlFiles = (current?.files || []).filter((f: any) => /\.(html?)$/i.test(f.name));
 	$: engineInfo = status?.engines?.[engine] || {};
 	$: engineAvailable = engineInfo.available === true;
-	$: if (status && routing && engine !== profileEngine) { profiles = optionsForEngine(routing, status, engine); profileEngine = engine; profile = matchingProfile(profile) || ''; }
 	$: engineDisabledReason = engineInfo.reason || `${engineLabel(engine)} requires the official CLI binary and a isolated runtime to be ready.`;
 	$: validation = lastAssistant?.validation;
 	$: toolRows = busy ? (current?.live?.tools || []) : (lastAssistant?.tools || current?.live?.tools || []);
@@ -111,42 +134,29 @@
 				? { text: 'Failed', tone: 'crit' }
 				: lastAssistant?.codeStatus === 'saved'
 					? { text: 'Saved', tone: 'ok' }
-					: { text: lastAssistant?.codeStatus === 'saved_no_html' ? 'Saved · no web entry' : lastAssistant?.codeStatus || 'Idle', tone: '' };
+					: { text: lastAssistant?.codeStatus === 'no_files' ? 'No files saved' : lastAssistant?.codeStatus === 'saved_no_html' ? 'Saved · no web entry' : lastAssistant?.codeStatus || 'Idle', tone: '' };
 
 	function matchingProfile(value: unknown): string {
         const flat = String(value || '').replace(/^cove:/, '');
         return profiles.find(p => p.profile === value || p.profile.replace(/^cove:/, '') === flat)?.profile || '';
     }
     function optionsForEngine(rt: any, st: any, eng: CoveCodeEngine): CoveRouteOption[] {
-        const all = routeProfiles(rt, 'code');
-        if (eng === 'opencode' || eng === 'antigravity') {
-            const allowed = st?.engines?.[eng]?.allowedProfiles;
-            if (!Array.isArray(allowed)) return [];
-            const keys = new Set(allowed.map((x: any) => String(x).replace(/^cove:/, '')));
-            return all.filter(p => keys.has(p.profile.replace(/^cove:/, '')) && !p.profile.startsWith('cove:subscription:'));
-        }
-        return all;
+        const allowed = st?.engines?.[eng]?.allowedProfiles;
+        if (!Array.isArray(allowed)) return [];
+        const keys = new Set(allowed.map(x => String(x).replace(/^cove:/, '')));
+        return routeProfiles(rt, 'code').filter(p => /^(cove:)?(model|combo):/.test(p.profile)
+            && keys.has(p.profile.replace(/^cove:/, '')));
     }
-    function ensureProfile() {
-		if (!profiles.some((p) => p.profile === profile)) {
-			profile = profiles.find(p=>!p.profile.startsWith('cove:subscription:'))?.profile || '';
-		}
-	}
 
-	async function loadCore() {
+    async function loadCore() {
 		const [st, rt, ch] = await Promise.all([coveApi('/status'), coveApi('/routing'), coveApi('/chats?mode=code')]);
 		status = st;
 		routing = rt;
-		profiles = optionsForEngine(rt, st, engine);
-		profileEngine = engine;
 		chats = ch?.chats || [];
-		const preferred = status?.selectedByMode?.code || routing?.selected?.profile || '';
-		if (!profiles.some((p) => p.profile === profile)) {
-			profile = profiles.find((p) => !p.profile.startsWith('cove:subscription:') && p.label.toLowerCase().includes('auto'))?.profile || profiles.find((p) => !p.profile.startsWith('cove:subscription:') && p.profile === preferred)?.profile || profiles.find(p=>!p.profile.startsWith('cove:subscription:'))?.profile || '';
-		}
-	}
+        selectRoutes(engine, preference(preferenceKey(engine)) || '');
+    }
 
-	async function refreshBuild(id: string) {
+    async function refreshBuild(id: string) {
 		const version = ++buildRequestVersion;
 		const out = await coveApi(`/build?id=${encodeURIComponent(id)}`);
 		if (destroyed || version !== buildRequestVersion) return false;
@@ -159,12 +169,12 @@
 
 	async function checkCliVerification(project: any) {
 		const first = project?.messages?.find((m: any) => m.role === 'user');
-		if (!first?.text?.startsWith('Cove CLI verification:')) { cliVerification = ''; verifyProject = ''; return; }
+		if (status?.providerMode !== 'live' || !first?.text?.startsWith('Cove CLI verification:')) { cliVerification = ''; verifyProject = ''; return; }
 		const assistant = [...(project.messages || [])].reverse().find((m: any) => m.role === 'assistant');
 		if (!assistant) return;
 		const id = project.id;
-		if (verifyProject === id && cliVerification) return;
-		verifyProject = id;
+		if (verifyProject === id + ':' + project.lastJobId && cliVerification && project.lastJobId) return;
+		verifyProject = id + ':' + project.lastJobId;
 		if (assistant.error || assistant.executionMode !== 'official-cli' || assistant.fixture !== false || !assistant.cliVersion || !assistant.model || !['saved','saved_no_html'].includes(assistant.codeStatus)) {
 			cliVerification = 'Not verified: no completed official CLI run with an observed serving model.';
 			return;
@@ -197,10 +207,13 @@
 		projectOpening = true;
 		try {
 			if (!(await refreshBuild(id))) return;
-			if (!embeddedMode && isCodeEngine(current.engine)) engine = current.engine;
-			onProjectChange(current.id);
-			if (current.profile) profile = matchingProfile(current.profile) || '';
-			resetPanel();
+			if (isCodeEngine(current.engine) && (current.busy || !embeddedMode || id !== initialProject)) {
+                engine = current.engine;
+                onEngineChange(engine);
+            }
+            onProjectChange(current.id);
+            selectRoutes(engine, (current.busy ? null : preference(preferenceKey(engine))) ?? current.profile);
+            resetPanel();
 			panelOpen = true;
 			activePanel = current?.busy ? 'activity' : 'preview';
 		} catch (err) {
@@ -237,6 +250,7 @@
 			if (uploads.length) body.uploads = uploads;
 			const out = await coveApi('/code/send', { method: 'POST', body });
 			current = out.chat;
+			rememberRoute(profile);
 			onProjectChange(current.id);
 			pendingOperation = null;
 			text = '';
@@ -272,18 +286,22 @@
 	}
 
 	async function retryBuild() {
-		if (!current?.id || !current.retryKey || !profiles.some(p => p.profile === profile)) return;
+		if (busy || projectOpening || !engineAvailable || !current?.id || !current.retryKey || !profiles.some(p => p.profile === profile)) return;
 		actionError = '';
 		try {
+			sending = true;
 			const out = await coveApi('/code/retry', {
 				method: 'POST',
 				body: { id: current.id, retryKey: current.retryKey, profile, engine }
 			});
 			current = out.chat;
+			rememberRoute(profile);
+			resetPanel();
+			activePanel = 'activity';
 			schedulePoll();
 		} catch (err) {
 			actionError = extractCoveErrorMessage(err);
-		}
+		} finally { sending = false; }
 	}
 
 	async function mintTicketUrl(rev?: string | null): Promise<string> {
@@ -364,34 +382,13 @@
 		try {
 			const file = current.files.find((f: any) => f.name === name);
 			if (!file || file.size > 200000) throw new Error('Diff is limited to text files up to 200 KB.');
-			const qs = new URLSearchParams({ chat: id, kind: 'checkpoint', checkpoint: rev });
-			const res = await fetch(COVE_API_BASE + '/code/download?' + qs.toString(), {
-				credentials: 'same-origin', headers: coveAuthHeaders()
-			});
-			if (!res.ok || !res.body) throw new Error('Checkpoint could not be read.');
-			const reader = res.body.getReader();
-			const chunks: Uint8Array[] = [];
-			let total = 0;
-			try {
-				while (true) {
-					const r = await reader.read();
-					if (r.done) break;
-					total += r.value.byteLength;
-					if (total > 8_000_000) { await reader.cancel(); throw new Error('This checkpoint exceeds the 8 MB comparison limit. Download it to review locally.'); }
-					chunks.push(r.value);
-				}
-			} finally { reader.releaseLock(); }
-			const buffer = new Uint8Array(total);
-			let offset = 0;
-			for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.byteLength; }
-			const [{ default: JSZip }, { createTwoFilesPatch }] = await Promise.all([import('jszip'), import('diff')]);
-			const archive = await JSZip.loadAsync(buffer);
-			const entry = archive.file(name) || archive.file('files/' + name) || archive.file('workspace/' + name);
-			if (!entry) throw new Error('This file is not present in the chosen checkpoint. Choose another baseline to compare.');
-			const size = (entry as any)._data?.uncompressedSize;
-			if (!Number.isFinite(size) || size > 200000) throw new Error('Checkpoint file exceeds the 200 KB text comparison limit.');
-			const before = await entry.async('string');
-			const after = await coveApiText('/projects/file?chat=' + encodeURIComponent(id) + '&name=' + encodeURIComponent(name));
+			const qsBefore = new URLSearchParams({ chat: id, checkpoint: rev, name });
+			const qsAfter = new URLSearchParams({ chat: id, name });
+			const [{ createTwoFilesPatch }, before, after] = await Promise.all([
+				import('diff'),
+				coveApiText('/projects/checkpoint-file?' + qsBefore.toString()),
+				coveApiText('/projects/file?' + qsAfter.toString())
+			]);
 			if (version !== diffVersion || current?.id !== id || destroyed || name !== fileName || rev !== diffRevision) return;
 			if (before.includes('\0') || after.includes('\0')) throw new Error('Binary files cannot be compared as text.');
 			diffText = before === after ? 'No text changes since this checkpoint.' : createTwoFilesPatch(name + ' (checkpoint)', name + ' (current)', before, after, '', '', { context: 3 });
@@ -479,6 +476,7 @@
 		cliVerification = '';
 		verifyProject = '';
 		onProjectChange('');
+		selectRoutes(engine, preference(preferenceKey(engine, '')) || '');
 		pendingOperation = null;
 		text = '';
 		uploads = [];
@@ -522,10 +520,18 @@
 				<div class="workspace-heading">
 					<span class="workspace-icon" aria-hidden="true">⌘</span>
 					<div class="workspace-title"><strong>{current?.title || 'New coding project'}</strong>
-						<small>{engineLabel(engine)} · MacNAS</small></div>
+						<small class="engine-line">
+                            <select aria-label="Project engine" value={engine} disabled={busy || projectOpening || !!deletingProject}
+                                on:change={e => chooseEngine(e.currentTarget.value)}>
+                                {#each COVE_CODE_ENGINES as eng}
+                                    <option value={eng} disabled={!status?.engines?.[eng]?.available}>{engineLabel(eng)}{status?.engines?.[eng]?.available ? '' : ' — ' + (status?.engines?.[eng]?.reason || 'Unavailable')}</option>
+                                {/each}
+                            </select> · MacNAS
+                        </small></div>
 				</div>
-				<span class="badge {statusBadge.tone}">{statusBadge.text}</span>
-				{#if current?.id}<span class="subtle">{current.files?.length || 0} files</span><button type="button" class="work-btn danger" disabled={busy || projectOpening || !!deletingProject} on:click={() => deletionTarget = current}>Delete project</button>{/if}
+				{#if status?.providerMode !== 'live'}<span class="badge warn">Offline fixture</span>{/if}
+                <span class="badge {statusBadge.tone}">{statusBadge.text}</span>
+				{#if current?.id}<span class="subtle">{current.files?.length || 0} {current.files?.length === 1 ? 'file' : 'files'}</span><button type="button" class="work-btn danger" disabled={busy || projectOpening || !!deletingProject} on:click={() => deletionTarget = current}>Delete project</button>{/if}
 				<button type="button" class="work-btn" on:click={() => panelOpen = !panelOpen} aria-expanded={panelOpen}>{panelOpen ? 'Hide workspace' : 'Show workspace'}</button>
 			</header>
 			<div class="workspace-grid" class:split={panelOpen}>
@@ -549,7 +555,7 @@
 								{#each current.messages as m, i (i)}
 									<article class="conversation-message" class:from-user={m.role === 'user'}>
 										<div class="message-label">{m.role === 'user' ? 'You' : engineLabel(m.engine || engine)}
-											{#if m.model}<small>{displayModelName(m.model)}</small>{/if}
+											{#if m.model && !m.error && !m.failureKind}<small>{displayModelName(m.model)}{#if m.modelRequested && displayModelName(m.modelRequested) !== displayModelName(m.model)} (from {displayModelName(m.modelRequested)}){/if}</small>{/if}
 										</div>
 										{#if m.role === 'assistant' && /API Error:|returned HTTP 429|returned HTTP 503|RESOURCE_EXHAUSTED/i.test(m.text || '')}
 											<p>{coveFailureSummary(m.text)}</p>
@@ -561,7 +567,10 @@
 										{:else}
 											<div class="user-text">{m.text || ''}</div>
 										{/if}
-										{#if m.uploads?.length}<small>Attachments: {m.uploads.join(', ')}</small>{/if}
+										{#each m.handoffs || [] as h}
+                                            <small class="handoff">{displayModelName(h.fromModel)} → {displayModelName(h.toModel)} · {failureKindLabel(h.reason)}{h.httpStatus ? ' (' + h.httpStatus + ')' : ''} · checkpoint {h.checkpointRev}</small>
+                                        {/each}
+                                        {#if m.uploads?.length}<small>Attachments: {m.uploads.join(', ')}</small>{/if}
 									</article>
 								{/each}
 							</div>
@@ -572,8 +581,8 @@
 						{/if}
 						{#if lastAssistant?.error}<div class="callout crit" role="alert">{lastAssistant.failureKind ? failureKindLabel(lastAssistant.failureKind) + ': ' : ''}{coveFailureSummary(lastAssistant.error)}</div>{/if}
 						{#if cliVerification}<div role="status" class="callout {cliVerification.startsWith('Verified:') ? 'ok' : 'warn'}">{cliVerification}</div>{/if}
-						{#if !busy && current?.retryKey && (lastAssistant?.error || current?.handoff?.nonce)}
-							<button class="work-btn" type="button" disabled={!engineAvailable} on:click={retryBuild}>{current?.handoff ? 'Resume checkpoint' : 'Retry selected route'}</button>
+						{#if !busy && current?.retryKey && (lastAssistant?.error || lastAssistant?.failureKind === 'stopped' || current?.handoff?.nonce)}
+							<button class="work-btn" type="button" disabled={!engineAvailable || !profile || projectOpening} on:click={retryBuild}>{current?.handoff ? 'Resume' : 'Retry'} with {profileLabel}</button>
 						{/if}
 					</div>
 					<div class="composer-dock">
@@ -581,7 +590,10 @@
 						{#if !engineAvailable}
 							<div class="callout warn" role="status"><strong>{engineLabel(engine)} unavailable.</strong> {engineDisabledReason}</div>
 						{/if}
-						<div class="project-picker-bar">
+						{#if engineAvailable && !profile}
+                            <div class="callout warn" role="status">{profiles.length ? 'Choose a compatible free route. The previous selection is unavailable.' : 'No compatible free route is ready. Check Cove Router for cooldowns.'}</div>
+                        {/if}
+                        <div class="project-picker-bar">
 							<span class="computer-label"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>MacNAS</span>
 							<span class="divider"></span>
 							<label class="sr-only" for="project-select">Choose project</label>
@@ -606,11 +618,9 @@
 							<div class="composer-controls">
 								<label class="attach-btn" title="Attach files">+<span class="sr-only">Attach files</span><input type="file" multiple on:change={handleUploadInput} /></label>
 								<span class="sandbox-indicator" title="Runs inside a confined Cove workspace. Host filesystem and unapproved network access remain blocked.">◈ Workspace only</span>
-								{#if !embeddedMode}
-									<select bind:value={engine} aria-label="Engine" disabled={busy}>{#each COVE_CODE_ENGINES as eng}<option value={eng} disabled={status?.engines?.[eng]?.available !== true}>{engineLabel(eng)}</option>{/each}</select>
-								{/if}
+
 								<label class="sr-only" for="codeProfile">Code model route</label>
-								<select id="codeProfile" bind:value={profile} aria-label="Code route" disabled={busy || projectOpening}>
+								<select id="codeProfile" bind:value={profile} on:change={e => rememberRoute(e.currentTarget.value)} aria-label="Code route" disabled={busy || projectOpening}>
 									<option value="" disabled>Choose model route</option>
 									{#each [...new Set(profiles.map(p => p.provider || 'Free models'))] as group}
 										<optgroup label={group}>
@@ -625,7 +635,7 @@
 								{/if}
 							</div>
 						</div>
-						<p class="composer-note">Private MacNAS projects · Free routes or selected subscription · No paid fallback</p>
+						<p class="composer-note">Private MacNAS projects · Verified free routes only</p>
 					</div>
 				</div>
 				{#if panelOpen}
@@ -646,10 +656,10 @@
 							{#if htmlFiles.length > 1}<div class="panel-toolbar"><label for="preview-entry">Entry</label><select id="preview-entry" bind:value={entryChoice} disabled={busy || previewLoading}>{#each htmlFiles as file}<option value={file.name}>{file.name}</option>{/each}</select></div>{/if}
 							{#if previewFrameUrl}
 								<div class="preview-surface"><iframe title="Private project preview" sandbox="allow-scripts" referrerpolicy="no-referrer" src={previewFrameUrl}></iframe></div>
-								<p class="panel-note">Static check: {previewMeta?.startup || 'not checked'} · Interaction: {previewMeta?.interaction || 'not verified'} · Private snapshot</p>
+								<p class="panel-note">Static check {previewMeta?.startup || 'pending'} · {previewMeta?.interaction === 'pass' ? 'Interaction verified' : 'Interaction unverified'} · Private snapshot</p>
 							{:else}
 								<div class="panel-empty"><span class="panel-symbol">▣</span>
-									<strong>{busy ? 'Build in progress' : htmlFiles.length ? 'Your browser app is ready to preview' : 'No browser entry yet'}</strong>
+									<strong>{busy ? 'Build in progress' : htmlFiles.length ? 'HTML found · run a private preview' : 'No browser entry yet'}</strong>
 									<p>{busy ? 'Preview is enabled after the project is saved.' : htmlFiles.length ? 'Run the saved HTML snapshot in a network-blocked browser sandbox.' : current?.files?.length ? 'This project is not a web app. Create an HTML entry point to play or view it here.' : 'Build a project with an HTML entry point to see it here.'}</p>
 									{#if current?.files?.length && !htmlFiles.length && !busy}<button class="work-btn" type="button" on:click={promptForWeb}>Convert to browser app</button>{/if}
 								</div>
@@ -688,7 +698,22 @@
 								{#if toolRows.length}
 									<ol class="tool-events">{#each toolRows as tool, i (i)}<li><span class:failed={tool.failed}>{tool.failed ? '✗' : '●'}</span><div><strong>{tool.name}</strong>{#if tool.detail}<small>{friendlyCoveText(tool.detail)}</small>{/if}</div><span class="badge {tool.failed ? 'crit' : busy ? 'info' : 'ok'}">{tool.failed ? 'failed' : tool.status === 'started' || tool.status === 'in_progress' ? 'running' : tool.status === 'done' || tool.status === 'completed' ? 'done' : busy ? 'recorded' : 'done'}</span></li>{/each}</ol>
 								{:else}<p class="panel-note">No tool activity recorded yet.</p>{/if}
-								{#if current?.handoff}<p class="panel-note">Checkpoint retained: {current.handoff.reason || 'saved'}</p>{/if}
+								{#if current?.handoff}<p class="panel-note">Checkpoint retained: {failureKindLabel(current.handoff.reason || 'saved')}</p>{/if}
+								{#if lastAssistant?.handoffs?.length}
+									<h3>Model handoffs</h3>
+									<ol class="tool-events">
+										{#each lastAssistant.handoffs as h, i (i)}
+											<li>
+												<span>⇄</span>
+												<div>
+													<strong>{displayModelName(h.fromModel)} → {displayModelName(h.toModel)}</strong>
+													<small>{failureKindLabel(h.reason || 'quota')}{#if h.checkpointRev} · checkpoint {h.checkpointRev}{/if}</small>
+												</div>
+												<span class="badge info">free</span>
+											</li>
+										{/each}
+									</ol>
+								{/if}
 								{#if checkpoints.length}
 									<h3>Checkpoints</h3>
 									{#each checkpoints.slice(0, 10) as cp (cp.rev)}<div class="checkpoint-row"><span>{cp.label} · {cp.fileCount} files</span><button type="button" class="work-btn compact" on:click={async () => {try { await downloadCoveArtifact(current.id, 'checkpoint', { checkpoint: cp.rev }); } catch (err) { actionError = extractCoveErrorMessage(err); }}}>Download</button></div>{/each}
@@ -727,7 +752,11 @@
 	:global(.cove-shell.cove-embedded .cove-main:has(.desktop-workspace)) {width:100%;max-width:100%;padding:0;margin:0;}
 	.desktop-workspace {display:flex;flex-direction:column;height:calc(100dvh - 160px);min-height:480px;min-width:0;container-type:inline-size;}
 	.desktop-loading {text-align:center;padding:40px;color:var(--muted);}
-	.workspace-bar {display:flex;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid var(--line);min-width:0;}
+	.engine-line {display:flex;align-items:center;gap:5px;white-space:nowrap}
+    .engine-line select {width:8.6rem;max-width:100%;padding:3px 4px;border:0;background-color:transparent;color:inherit;font:inherit;cursor:pointer;appearance:auto}
+    .engine-line option {background:Canvas;color:CanvasText}
+    .handoff {display:block;overflow-wrap:anywhere;color:var(--muted)}
+    .workspace-bar {display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid var(--line);min-width:0;}
 	.workspace-heading {display:flex;align-items:center;gap:10px;min-width:0;flex:1;}
 	.workspace-icon,.workspace-emblem {display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);border-radius:13px;font-size:20px;width:36px;height:36px;flex:none;}
 	.workspace-title {display:grid;min-width:0;line-height:1.4;}
@@ -773,8 +802,9 @@
 	.work-btn:hover:not(:disabled) {background:var(--surface-2);}
 	.work-btn:disabled {opacity:.45;}
 	.work-btn.compact {padding:4px 8px;}
-    .work-btn.danger {color:#fca5a5;border-color:#854141;}
-    .work-btn.danger.confirm {background:#a73333;color:#fff;border-color:#a73333;}
+    .work-btn.danger {color:var(--crit);border-color:color-mix(in srgb,var(--crit) 35%,transparent);background:transparent;}
+    .work-btn.danger:hover:not(:disabled) {background:var(--crit-soft);}
+    .work-btn.danger.confirm {background:var(--crit);color:var(--surface);border-color:var(--crit);}
     .saved-build-actions {display:flex;align-items:center;gap:6px;flex:none;}
     .delete-dialog::backdrop {background:#0009;}
     .delete-dialog {margin:auto;color:inherit;width:min(440px,calc(100% - 40px));background:var(--surface-2);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:0 18px 60px #0007;}
@@ -822,7 +852,13 @@
 	.tool-events li small {display:block;color:var(--muted);font-size:11px;overflow-wrap:anywhere;}
 	.checkpoint-row {display:flex;align-items:center;justify-content:space-between;gap:6px;margin:0 12px;padding:8px 0;border-bottom:1px solid var(--line);font-size:12px;}
 	@container (max-width:720px) {
-		.desktop-workspace {height:auto;min-height:calc(100dvh - 160px);}
+        .workspace-bar {padding:8px;gap:6px}
+        .workspace-heading {flex-basis:100%}
+        .composer-controls {flex-wrap:wrap}
+        .composer-controls select {min-width:0;flex:1;max-width:70%}
+		.workspace-grid {display:flex;flex-direction:column;overflow-y:auto;overscroll-behavior:contain}
+        .conversation-column,.workbench {flex:none;}
+        .conversation-scroll {flex:auto;}
 		.workspace-grid.split {grid-template-columns:minmax(0,1fr);}
 		.conversation-scroll {min-height:240px;max-height:50dvh;}
 		.workbench {height:min(65dvh,600px);border-left:0;border-top:1px solid var(--line);}

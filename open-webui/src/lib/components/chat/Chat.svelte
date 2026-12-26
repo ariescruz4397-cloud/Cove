@@ -170,7 +170,7 @@
 	import { uploadFile } from '$lib/apis/files';
 	import { createOpenAITextStream } from '$lib/apis/streaming';
 	import { getFunctions } from '$lib/apis/functions';
-	import { coveConversationKey, loadCoveConversation, saveCoveConversation, isCodeEngine, type CoveMode, type CoveCodeEngine } from '$lib/cove/stores';
+	import { lastEngine, coveConversationKey, loadCoveConversation, saveCoveConversation, isCodeEngine, type CoveMode, type CoveCodeEngine } from '$lib/cove/stores';
 	import EngineSelector from '$lib/components/cove/EngineSelector.svelte';
 	import CoveCodeWorkspace from '$lib/components/cove/CoveCodeWorkspace.svelte';
 	import { getOAuthClientAuthorizationUrl, initiateOAuthRedirect } from '$lib/apis/configs';
@@ -230,6 +230,7 @@
 	const chatId = embedded ? writable('') : _chatId;
 	let coveMode: CoveMode = 'chat';
 	let coveBusy = false;
+	let coveLastEngine: CoveCodeEngine = 'claude';
 	let coveProject = '';
 	let coveText = '';
 	let coveUploads: { name: string; data: string }[] = [];
@@ -242,7 +243,25 @@
 		coveUploads = [];
 	}
 	function syncCoveConversation(userId: string | undefined, id: string, url: URL) {
-		const key = coveConversationKey(userId, id);
+		let key = coveConversationKey(userId, id);
+        // Keep unsaved Code tabs distinct. A reload preserves this history entry.
+        if (!key && userId && url.pathname === '/' && typeof window !== 'undefined') {
+            // SvelteKit reconstructs history.state during startup. Use its
+            // stable entry id and the tab's session to recover our own key.
+            const state = window.history.state;
+            const entry = state?.['sveltekit:history'];
+            const slot = Number.isSafeInteger(entry) ? 'cove.draft.v1:' + entry : '';
+            let draft = state?.coveDraft;
+            try {
+                if (slot && !draft) draft = sessionStorage.getItem(slot);
+            } catch { /* Session storage may be blocked. */ }
+            draft ||= crypto.randomUUID?.() || Date.now().toString(36);
+            try {
+                if (slot) sessionStorage.setItem(slot, draft);
+            } catch { /* Fall back to history state only. */ }
+            if (!state?.coveDraft) window.history.replaceState({...state, coveDraft: draft}, '');
+            key = coveConversationKey(userId, 'draft-' + draft);
+        }
 		const queryId = url.pathname === '/' ? url.searchParams.get('coveProject') || '' : '';
 		const queryMode = url.pathname === '/' ? url.searchParams.get('coveEngine') : null;
 		const contextKey = [userId || '', id || '', url.pathname, queryId, queryMode || ''].join('|');
@@ -253,17 +272,21 @@
 		const stored = loadCoveConversation(key);
 		coveMode = stored.mode;
 		coveProject = stored.project;
-		if (isCodeEngine(queryMode)) coveMode = queryMode;
+		if (!stored.project && queryMode === 'code') coveMode = lastEngine(userId);
+		if ((!stored.project || (queryId && stored.project !== queryId)) && isCodeEngine(queryMode)) coveMode = queryMode;
 		if (/^[a-zA-Z0-9_-]{1,128}$/.test(queryId)) {
 			coveProject = queryId;
 			if (coveMode === 'chat') coveMode = 'claude';
 		}
+		coveLastEngine = isCodeEngine(coveMode) ? coveMode : lastEngine(userId);
 	}
 	$: if (!embedded) syncCoveConversation($user?.id, $chatId, $page.url);
 	function selectCoveMode(mode: CoveMode) {
-		if (mode !== 'chat' && (prompt.trim() || files.length)) {
+		if (coveBusy || streaming) return;
+		if (coveMode === 'chat' && mode !== 'chat' && (prompt.trim() || files.length)) {
 			toast.info('Your unsent chat draft stays in Chat. Add coding attachments in the Code composer.');
 		}
+		if (isCodeEngine(mode)) coveLastEngine = mode;
 		coveMode = mode;
 		saveCoveConversation(covePreferenceKey, { mode, project: coveProject });
 	}
@@ -7079,11 +7102,11 @@
 					>
 						<div class="sr-only" aria-live="polite" aria-atomic="true">{liveStatus}</div>
 						{#if !embedded && !isShared && !$temporaryChat}
-							<EngineSelector mode={coveMode} disabled={streaming || coveBusy} onSelect={selectCoveMode} />
+							<EngineSelector mode={coveMode} disabled={streaming || coveBusy} onSelect={(mode) => selectCoveMode(mode === 'chat' ? mode : coveLastEngine)} />
 						{/if}
 						{#if !embedded && !isShared && !$temporaryChat && coveMode !== 'chat'}
 							{#key coveContext}
-								<CoveCodeWorkspace embeddedMode={true} engine={coveMode as CoveCodeEngine} onBusyChange={(busy) => coveBusy = busy}
+								<CoveCodeWorkspace embeddedMode={true} onEngineChange={selectCoveMode} engine={coveMode as CoveCodeEngine} onBusyChange={(busy) => coveBusy = busy}
 									initialProject={coveProject} onProjectChange={setCoveProject}
 									bind:text={coveText} bind:uploads={coveUploads} />
 							{/key}

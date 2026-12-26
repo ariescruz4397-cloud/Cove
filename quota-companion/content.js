@@ -1,5 +1,5 @@
 (()=>{
-if(window.top!==window||location.origin!=='http://127.0.0.1:4174')return;
+if(window.top!==window||!['http://127.0.0.1:4174','http://127.0.0.1:4274'].includes(location.origin))return;
 document.documentElement.dataset.coveQuotaCompanion='1';
 const el=(t,s,c)=>{const e=document.createElement(t);if(s)e.textContent=s;if(c)e.className=c;return e;};
 const format=x=>Number(x).toLocaleString(undefined,{maximumFractionDigits:2});

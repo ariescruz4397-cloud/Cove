@@ -57,8 +57,8 @@ async def cove_status(
 ) -> JsonObject:
     settings = services.requests.current_settings()
     cove.bind_settings(settings)
-    connections = cove.provider_connections(services, settings)
     routing = cove.routing_payload(services)
+    connections = routing.get("connections") or cove.provider_connections(services, settings)
     return {
         "status": "running",
         "router": "free-claude-code",
@@ -66,7 +66,7 @@ async def cove_status(
         "providerMode": cove.provider_mode,
         "liveAllowed": cove.live_allowed,
         "connections": connections,
-        "engines": cove.activity_payload(services)["engines"],
+        "engines": cove.activity_payload(services, routing=routing)["engines"],
         "modelsReady": sum(1 for m in routing["models"] if m["ready"]),
         "combos": len(routing["combos"]),
     }

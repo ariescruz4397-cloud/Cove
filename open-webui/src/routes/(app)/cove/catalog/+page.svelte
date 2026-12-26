@@ -130,7 +130,7 @@
 									{#if m.capabilities?.file}<span class="badge info">File candidate</span>{/if}
 								</td>
 								<td>
-									<span class="badge {m.ready ? 'ok' : 'warn'}">{m.cooldownSeconds ? 'Cooling' : m.ready ? 'Ready' : m.state}</span>
+									<span class="badge {m.ready && status?.providerMode === 'live' ? 'ok' : 'warn'}">{m.cooldownSeconds ? 'Cooling' : m.ready ? (status?.providerMode === 'live' ? 'Eligible' : 'Fixture only') : m.state}</span>
 									{#if m.reason}<br /><small class="muted">{friendlyCoveText(m.reason)}</small>{/if}
 								</td>
 								<td>
@@ -144,7 +144,7 @@
 												title={[m.tests?.[cap]?.source || 'untested', m.tests?.[cap]?.tested_at, friendlyCoveText(m.tests?.[cap]?.detail || m.tests?.[cap]?.category), cap === 'code' ? 'Function-call probe; not a CLI build' : 'Synthetic capability fixture'].filter(Boolean).join(' · ')}
 												on:click={() => runModelTest(m, cap)}
 											>
-												{cap === 'code' ? 'Tool call' : cap}: <span class="badge {testTone(testState(m, cap))}">{testState(m, cap)}</span>
+												{cap === 'code' ? 'Tool call' : cap}: <span class="badge {testTone(testState(m, cap))}">{m.tests?.[cap]?.source === 'fixture' ? 'Fixture · ' : ''}{testState(m, cap)}</span>
 											</button>
 										{/each}
 									</div>

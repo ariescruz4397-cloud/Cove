@@ -164,7 +164,20 @@ class CoveService:
     def cooldown_remaining(self, ref: str) -> int:
         import math
         until = self._cooldowns.get(ref)
-        return max(0, math.ceil(until - time.monotonic())) if until is not None else 0
+        if until is None:
+            return 0
+        rem = math.ceil(until - time.monotonic())
+        if rem <= 0:
+            self._cooldowns.pop(ref, None)
+            return 0
+        return rem
+
+    def _record_cooldown(self, ref: str, seconds: float = COOLDOWN_SECONDS) -> None:
+        now = time.monotonic()
+        # Lazily prune expired entries so cooldown map stays bounded.
+        for key in [k for k, exp in self._cooldowns.items() if exp <= now]:
+            self._cooldowns.pop(key, None)
+        self._cooldowns[ref] = now + seconds
 
     def is_cooled_down(self, ref: str) -> bool:
         return self.cooldown_remaining(ref) > 0
@@ -173,6 +186,8 @@ class CoveService:
 
     def _model_ids_for_provider(self, services: ApiServices, fcc_id: str) -> list[str]:
         ids: set[str] = set()
+        from .policy import TESTED_4274
+        ids.update(ref.split("/",1)[1] for ref in TESTED_4274 if ref.startswith(fcc_id + "/"))
         cached_fn = getattr(services.requests, "cached_model_ids", None)
         if callable(cached_fn):
             try:
@@ -185,6 +200,15 @@ class CoveService:
             pid, _, mid = ref.partition("/")
             if pid == fcc_id and mid:
                 ids.add(mid)
+        # Enabled combo members can precede a cache refresh or a manual test.
+        # They still go through evaluate_route and the normal free-only checks.
+        for combo in self.store.combos().values():
+            if combo.get("enabled", True):
+                for target in combo.get("targets", []):
+                    ref = target.get("model") if isinstance(target, dict) else target
+                    pid, _, mid = str(ref or "").partition("/")
+                    if pid == fcc_id and mid:
+                        ids.add(mid)
         for ref in self.store.test_results():
             pid, _, mid = ref.partition("/")
             if pid == fcc_id and mid:
@@ -308,11 +332,13 @@ class CoveService:
         settings = self.settings_of(services)
         self.bind_settings(settings)
         all_models: list[dict[str, Any]] = []
-        for pk in dict.fromkeys([*sorted(REMOTE_PROVIDERS), *sorted(LOCAL_PROVIDERS), *sorted(self.store.snapshot()["providers"])]):
+        provider_keys = [*sorted(REMOTE_PROVIDERS), *sorted(LOCAL_PROVIDERS), *sorted(self.store.snapshot()["providers"])]
+        for pk in dict.fromkeys(provider_keys):
             models, _ = self.free_models_for(services, pk, settings)
             for item in models:
                 item["profile"] = f"model:{item['id']}"
             all_models.extend(models)
+        all_models = list({item["id"]: item for item in all_models}.values())
         # Include explicitly added free model profiles even if local provider key was custom.
         seen_ids = {m["id"] for m in all_models}
         for ref, meta in self.store.profiles().items():
@@ -322,6 +348,9 @@ class CoveService:
                     item = el.as_dict()
                     item["profile"] = f"model:{ref}"
                     item["registered"] = "ready" if el.ready else el.state
+                    item["cooldownSeconds"] = self.cooldown_remaining(ref)
+                    if item["cooldownSeconds"]:
+                        item.update(ready=False, state="cooling", reason="Local retry cooldown active.")
                     all_models.append(item)
 
         combos_out: list[dict[str, Any]] = []
@@ -786,11 +815,13 @@ class CoveService:
             if kind == "combo" and self.store.get_combo(ident) is not None
             else ([ident] if kind == "model" else [])
         )
+        if refs and all(self.is_cooled_down(r) for r in refs):
+            return {"ok": False, "code": "ROUTE_COOLDOWN", "reason": "Wait for the free route cooldown or select another eligible route."}
         reasons: list[str] = []
         for ref in refs:
             el = evaluate_route(settings, ref, store=self.store)
             ok, code, msg = check_engine_model(engine, el)
-            if ok:
+            if ok and not self.is_cooled_down(ref):
                 return {
                     "ok": True,
                     "code": "OK",
@@ -824,10 +855,10 @@ class CoveService:
         verdict = self.validate_route_pair(settings, engine, model)
         if engine not in {"claude", "codex", "opencode", "antigravity"} or not verdict.get("ok"):
             return {**verdict, "ok": False, "candidates": []}
-        if verdict.get("routeKind")=="subscription":
-            return {**verdict,"candidates":[self.normalize_route_model(model)]}
+        if verdict.get("routeKind") == "subscription":
+            return {"ok": False, "code": "FREE_ROUTE_REQUIRED", "candidates": []}
         try:
-            resolved = CoveModelRouter(settings, self).resolve(self.normalize_route_model(model))
+            resolved = CoveModelRouter(settings, self).resolve(self.normalize_route_model(model), engine=engine)
         except ApplicationError:
             return {"ok": False, "code": "NO_READY_FREE_ROUTE", "reason": "No eligible free target is currently available outside local cooldown.", "candidates": []}
         ordered = [resolved.primary, *[candidate.target for candidate in resolved.fallbacks]]
@@ -891,7 +922,7 @@ class CoveService:
             })
             if failure.kind == FailureKind.RATE_LIMIT or failure.status_code == 429:
                 # Local cooldown backoff, NOT a provider quota reset time.
-                self._cooldowns[target.provider_model_ref] = time.monotonic() + COOLDOWN_SECONDS
+                self._record_cooldown(target.provider_model_ref)
             eligible = failure.kind in {
                 FailureKind.RATE_LIMIT,
                 FailureKind.OVERLOADED,
@@ -974,7 +1005,8 @@ class CoveService:
                 if response_status == 429:
                     kind, ref = route_kind(request_data.model)
                     cooled = served or (ref if kind == "model" else None)
-                    if cooled: self._cooldowns[cooled] = time.monotonic() + COOLDOWN_SECONDS
+                    if cooled:
+                        self._record_cooldown(cooled)
                 self.store.record_activity({
                     "profile": request_data.model,
                     "model": served if response_status is not None and response_status < 400 and outcome.failure_reason is None else None,
@@ -1102,7 +1134,8 @@ class CoveService:
             if status == 429:
                 kind, ref = route_kind(request_data.model)
                 cooled = (served if outcome.provider_id and outcome.model else None) or (ref if kind == "model" else None)
-                if cooled: self._cooldowns[cooled] = time.monotonic() + COOLDOWN_SECONDS
+                if cooled:
+                    self._record_cooldown(cooled)
             self.store.record_activity({
                 'profile': request_data.model,
                 'model': served if status < 400 and outcome.failure_reason is None and outcome.provider_id and outcome.model else None,
@@ -1161,6 +1194,18 @@ class CoveService:
         raw_headers: Mapping[str, str] | None = None,
         engine: str | None = "codex",
     ) -> Response:
+        settings = self.settings_of(services)
+        self.bind_settings(settings)
+        self.sync_subscription_models(services)
+        self.validate_engine_route(settings, engine or 'codex', request_data.model)
+        # The Workers AI OpenAI-compatible default can truncate the first CLI
+        # tool call. Respect explicit limits, including small diagnostic probes.
+        if (engine == "codex" and request_data.max_output_tokens is None
+                and request_data.model in {
+                    "cove:model:cloudflare/@cf/openai/gpt-oss-120b",
+                    "cove:model:cloudflare/@cf/openai/gpt-oss-20b",
+                }):
+            request_data = request_data.model_copy(update={"max_output_tokens": 4096})
         return await self._execute_native(
             services,
             'responses',
@@ -1177,6 +1222,16 @@ class CoveService:
         self.bind_settings(settings)
         data: list[dict[str, Any]] = []
         seen: set[str] = set()
+        eval_cache: dict[str, Any] = {}
+
+        def cached_eval(ref: str):
+            el = eval_cache.get(ref)
+            if el is None:
+                el = evaluate_route(settings, ref, store=self.store)
+                eval_cache[ref] = el
+            return el
+
+        ordered_engines = ("chat", "claude", "codex", "opencode", "antigravity")
         for pk in dict.fromkeys([*sorted(REMOTE_PROVIDERS), *sorted(LOCAL_PROVIDERS), *sorted(self.store.snapshot()["providers"])]):
             models, _ = self.free_models_for(services, pk, settings)
             for m in models:
@@ -1186,6 +1241,7 @@ class CoveService:
                 if mid in seen:
                     continue
                 seen.add(mid)
+                el = cached_eval(m["id"])
                 data.append({
                     "id": mid,
                     "object": "model",
@@ -1197,8 +1253,8 @@ class CoveService:
                     "cove_free": True,
                     "cove_route_kind": "model",
                     "cove_engines": [
-                        e for e in ("chat", "claude", "codex", "opencode", "antigravity")
-                        if check_engine_model(e, evaluate_route(settings, m["id"], store=self.store))[0]
+                        e for e in ordered_engines
+                        if check_engine_model(e, el)[0]
                     ],
                 })
         for combo in self.store.combos().values():
@@ -1207,7 +1263,14 @@ class CoveService:
             cid = f"{COMBO_PREFIX}{combo['id']}"
             # Include combo if at least one ready free target exists (validated on resolve).
             targets = [str(t.get("model") if isinstance(t, dict) else t) for t in combo.get("targets", [])]
-            if any(evaluate_route(settings, r, store=self.store).ready for r in targets):
+            if not all(cached_eval(r).free and cached_eval(r).supported_provider for r in targets):
+                continue
+            ready_els = [cached_eval(r) for r in targets if cached_eval(r).ready and not self.is_cooled_down(r)]
+            if ready_els:
+                combo_engines = [
+                    e for e in ordered_engines
+                    if any(check_engine_model(e, el)[0] for el in ready_els)
+                ]
                 data.append({
                     "id": cid,
                     "object": "model",
@@ -1217,13 +1280,13 @@ class CoveService:
                     "name": combo["name"],
                     "cove_free": True,
                     "cove_route_kind": "combo",
-                    "cove_engines": ["chat"],
+                    "cove_engines": combo_engines,
                 })
         for m in self.subscription_rows(services):
             if not m["ready"]: continue
             data.append({"id":m["profile"],"object":"model","created":0,"name":m["name"]+" · ChatGPT subscription",
                 "display_name":m["name"]+" · ChatGPT subscription","owned_by":"openai_subscription",
-                "cove_free":False,"cove_subscription":True,"cove_route_kind":"subscription","cove_engines":["chat","claude","codex"]})
+                "cove_free":False,"cove_subscription":True,"cove_route_kind":"subscription","cove_engines":["chat"]})
         return {"object": "list", "data": data}
 
     # ----- Model testing jobs -----
@@ -1416,28 +1479,40 @@ class CoveService:
             "result": job,
         }
 
-    def activity_payload(self, services: ApiServices) -> dict[str, Any]:
+    def activity_payload(self, services: ApiServices, *, routing: dict[str, Any] | None = None) -> dict[str, Any]:
         settings = self.settings_of(services)
         self.bind_settings(settings)
-        # Compute real engine availability from currently ready free models.
-        ready_models = self.routing_payload(services)["models"]
-        claude_ok = False
-        codex_ok = False
-        oc_profiles: list[str] = []
-        ag_profiles: list[str] = []
-        for m in ready_models:
-            if not m.get("ready"):
+        # Compute real engine availability from currently ready free models without redundant routing rebuilds.
+        ready_models = (routing if routing is not None else self.routing_payload(services))["models"]
+        # Same free-only compatibility matrix for every Code picker. Discovery
+        # never advances a round-robin cursor or sends an inference request.
+        profiles: dict[str, list[str]] = {e: [] for e in ("claude", "codex", "opencode", "antigravity")}
+        cache = {}
+
+        def eligible(ref):
+            if ref not in cache:
+                cache[ref] = evaluate_route(settings, ref, store=self.store)
+            return cache[ref]
+
+        for row in ready_models:
+            ref = row["id"]
+            if not row.get("ready") or self.is_cooled_down(ref):
                 continue
-            el = evaluate_route(settings, m["id"], store=self.store)
-            claude_ok = claude_ok or check_engine_model("claude", el)[0]
-            codex_ok = codex_ok or check_engine_model("codex", el)[0]
-            if check_engine_model("opencode", el)[0]: oc_profiles.append("model:" + m["id"])
-            if check_engine_model("antigravity", el)[0]: ag_profiles.append("model:" + m["id"])
+            el = eligible(ref)
+            for engine, choices in profiles.items():
+                if el.free and check_engine_model(engine, el)[0]:
+                    choices.append("model:" + ref)
         for combo in self.store.combos().values():
-            if not combo.get("enabled", True): continue
-            combo_route = COMBO_PREFIX + combo["id"]
-            if self.validate_route_pair(settings, "opencode", combo_route).get("ok"):
-                oc_profiles.append("combo:" + combo["id"])
+            if not combo.get("enabled", True):
+                continue
+            refs = [str(t.get("model") if isinstance(t, dict) else t) for t in combo.get("targets", [])]
+            if not all(eligible(r).free and eligible(r).supported_provider for r in refs):
+                continue
+            for engine, choices in profiles.items():
+                if any(not self.is_cooled_down(r) and check_engine_model(engine, eligible(r))[0] for r in refs):
+                    choices.append("combo:" + combo["id"])
+        claude_ok, codex_ok = bool(profiles["claude"]), bool(profiles["codex"])
+        oc_profiles, ag_profiles = profiles["opencode"], profiles["antigravity"]
         return {
             "recent": self.store.activity()[:30],
             "test": self.store.last_test_job(),
@@ -1452,7 +1527,7 @@ class CoveService:
             },
             "engines": {
                 "claude": {
-                    "available": claude_ok,
+                    "available": claude_ok, "allowedProfiles": profiles["claude"],
                     "implementation": "fcc-messages-worker",
                     "reason": None if claude_ok else "No ready tool-capable free model configured yet.",
                 },
@@ -1461,7 +1536,7 @@ class CoveService:
                 "antigravity": {"available": bool(ag_profiles), "allowedProfiles": ag_profiles,
                     "implementation": "fcc-gemini-worker", "reason": None if ag_profiles else "No verified free Google Gemini 4 Hydrogen route."},
                 "codex": {
-                    "available": codex_ok,
+                    "available": codex_ok, "allowedProfiles": profiles["codex"],
                     "implementation": "fcc-responses-worker",
                     "reason": None if codex_ok else "No ready tool-capable free model configured yet.",
                 },

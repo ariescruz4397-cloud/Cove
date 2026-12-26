@@ -49,6 +49,7 @@ try:
         check_flag_contract,
         parse_claude_line,
         parse_codex_line,
+        classify_failure_text,
         normalize_cli_events,
         build_opencode_config, build_opencode_argv, build_antigravity_argv,
         parse_opencode_line, parse_antigravity_line,
@@ -78,6 +79,7 @@ except ImportError:
         check_flag_contract,
         parse_claude_line,
         parse_codex_line,
+        classify_failure_text,
         normalize_cli_events,
         build_opencode_config, build_opencode_argv, build_antigravity_argv,
         parse_opencode_line, parse_antigravity_line,
@@ -572,8 +574,6 @@ class OfficialCliEngineRunner:
                 current_idx += 1
                 continue
 
-            if attempted_models and attempted_models[-1] != cur_model:
-                pass
             if cur_model not in attempted_models:
                 attempted_models.append(cur_model)
 
@@ -582,6 +582,11 @@ class OfficialCliEngineRunner:
             round_dir.mkdir(parents=True, exist_ok=True)
             stage_dir = round_dir / "staged-workspace"
             stage_info = stage_workspace_files(ws_dir, stage_dir)
+
+            if handoffs and stage_info["skipped"]:
+                last_error = {"code": "HANDOFF_STAGE_INCOMPLETE", "failure_kind": "internal",
+                              "message": "Workspace could not be staged in full. Checkpoint retained."}
+                break
 
             round_prompt = prompt
             if handoffs:
@@ -725,7 +730,7 @@ class OfficialCliEngineRunner:
                         pass
 
             # Always collect workspace outputs back before checkpointing or next round.
-            collect_workspace_files(stage_dir, ws_dir, stage_info["stagedSet"])
+            collected = collect_workspace_files(stage_dir, ws_dir, stage_info["stagedSet"])
             broker_sum = broker.summary()
             broker_summaries.append(broker_sum)
             try:
@@ -749,6 +754,10 @@ class OfficialCliEngineRunner:
                 break
 
             outcome = normalize_cli_events(engine, stdout_lines, model_requested=cur_model, returncode=rc)
+            observed = broker_sum.get("upstreamStatuses") or []
+            if outcome["ok"] and not is_fixture and (not observed or not 200 <= observed[-1] < 300):
+                outcome.update(ok=False, failure_kind="transport", code="CLI_UNCONFIRMED_RESPONSE",
+                               message="The CLI ended without a successful final gateway response.")
             if outcome["ok"]:
                 # Verify with broker what model FCC actually served (if gateway calls were made).
                 served_actual = (broker_sum["servedModels"][-1] if broker_sum["servedModels"] else None)
@@ -771,9 +780,6 @@ class OfficialCliEngineRunner:
                     "fixture": is_fixture,
                     "broker": broker_sum,
                 }
-                if publish_cb:
-                    # Ensure full text is visible in live stream if CLI emitted only full result blocks.
-                    pass
                 return {"ok": True, "final": final_payload, "error": None, "handoffs": handoffs}
 
             # Failure path — check if quota/rate-limit eligible for free-only handoff.
@@ -784,37 +790,38 @@ class OfficialCliEngineRunner:
                 "failure_kind": kind,
                 "text_so_far": outcome.get("text_so_far") or "",
                 "tools": outcome.get("tools") or [],
-                "served_model": (broker_sum["servedModels"][-1] if broker_sum["servedModels"] else outcome.get("served_model")),
+                "served_model": None,
                 "attempted_models": attempted_models,
                 "executionMode": execution_mode,
                 "fixture": is_fixture,
             }
+            if outcome.get("incomplete_reason"):
+                err_payload["incomplete_reason"] = str(outcome["incomplete_reason"])[:64]
+            if isinstance(outcome.get("usage"), dict) and outcome["usage"]:
+                err_payload["usage"] = outcome["usage"]
             if stderr_tail.strip():
                 err_payload["stderrTail"] = stderr_tail.strip()[-2000:]
             last_error = err_payload
 
-            # If stderr has additional context (CLI crashed before emitting result JSON), enrich message.
-            if kind != "quota" and stderr_tail.strip():
-                from_quota_text = stderr_tail.lower()
-                if any(k in from_quota_text for k in ("429", "rate limit", "rate_limit", "quota", "overloaded")):
+            if kind not in {"quota", "auth", "eligibility", "internal", "stopped"} and stderr_tail.strip():
+                stderr_kind, stderr_code = classify_failure_text(stderr_tail)
+                if stderr_kind == "quota":
                     kind = "quota"
-                    err_payload["failure_kind"] = "quota"
-                    err_payload["code"] = "CLI_QUOTA_OR_RATE_LIMIT"
+                    err_payload.update(failure_kind=kind, code=stderr_code)
 
-            # Only handoff on a quota failure or an observed terminal gateway
-            # availability error, never on local sandbox failures or model defects.
+            # A tool may print "quota" or "429". Only the broker has evidence
+            # of a failed inference request. A local 502 has no HTTP provenance.
             statuses = broker_sum.get("upstreamStatuses") or []
             last_status = statuses[-1] if statuses else None
-            if last_status == 429:
-                kind = "quota"
-                err_payload["failure_kind"] = kind
-            elif last_status in {408, 500, 502, 503, 504} and kind not in {"auth", "eligibility", "internal", "stopped"}:
-                kind = "transport"
-                err_payload["failure_kind"] = kind
-            unavailable = kind == "transport" and last_status in {408, 500, 502, 503, 504}
+            retryable = last_status in {408, 429, 500, 502, 503, 504}
+            if retryable and kind not in {"auth", "eligibility", "internal", "stopped"}:
+                kind = "quota" if last_status == 429 else "transport"
+                err_payload.update(failure_kind=kind, code=f"FREE_ROUTE_HTTP_{last_status}")
+            else:
+                retryable = is_fixture and not statuses and kind == "quota"
             remaining_handoffs = max_handoffs - len(handoffs)
             chosen_next_idx: int | None = None
-            if (kind == "quota" or unavailable) and remaining_handoffs > 0:
+            if retryable and remaining_handoffs > 0:
                 for j in range(current_idx + 1, len(candidates)):
                     next_ok, _ = await check_eligible(candidates[j])
                     if next_ok:
@@ -823,7 +830,7 @@ class OfficialCliEngineRunner:
             if chosen_next_idx is not None:
                 next_model = candidates[chosen_next_idx]
                 cp_rev = ""
-                if save_checkpoint_cb:
+                if save_checkpoint_cb and not collected["skipped"] and not stage_info["skipped"]:
                     try:
                         cp_rev = save_checkpoint_cb(f"{kind}-handoff-{len(handoffs) + 1}", {
                             "engine": engine,
@@ -844,6 +851,7 @@ class OfficialCliEngineRunner:
                     "fromModel": cur_model,
                     "toModel": next_model,
                     "reason": kind,
+                    "httpStatus": last_status,
                     "checkpointRev": cp_rev,
                     "round": len(handoffs) + 1,
                     "time": time.time(),

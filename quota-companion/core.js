@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-const ORIGIN='http://127.0.0.1:4174';
+const ORIGINS=new Set(['http://127.0.0.1:4174','http://127.0.0.1:4274']);
 const HOSTS={google:'https://aistudio.google.com/*',cloudflare:'https://dash.cloudflare.com/*'};
 const norm=s=>String(s??'').replace(/\s+/g,' ').trim();
 function config(input){
@@ -34,7 +34,7 @@ function parseGoogle(matrix){
  if(!Array.isArray(matrix)||matrix.length>150)return [];
  const h=matrix.findIndex(r=>Array.isArray(r)&&['MODEL','RPM','TPM','RPD'].every(k=>r.some(v=>norm(v).toUpperCase()===k)));if(h<0)return [];
  const header=matrix[h].map(x=>norm(x).toUpperCase());const result=[],seen=new Set();
- for(const line of matrix.slice(h+1)){if(!Array.isArray(line))continue;const name=norm(line[header.indexOf('MODEL')]);if(!/^(Gemini|Gemma)(?: |$)[\w .()+/-]{0,90}$/i.test(name)||seen.has(name))continue;
+ for(const line of matrix.slice(h+1)){if(!Array.isArray(line))continue;const category=norm(line[header.indexOf('CATEGORY')]);if(/^(Map|Search)\s+grounding$/i.test(category))continue;const name=norm(line[header.indexOf('MODEL')]);if(!/^(Gemini|Gemma)(?: |$)[\w .()+/-]{0,90}$/i.test(name)||seen.has(name))continue;
  const fields={};for(const k of ['RPM','TPM','RPD']){const v=parsePair(line[header.indexOf(k)]);if(v)fields[k]=v;}
  if(Object.keys(fields).length){result.push({name,...fields});seen.add(name);}if(result.length>=50)break;}
  return result;
@@ -43,6 +43,6 @@ function parseCloudflare(text){
  const m=norm(text).match(/^Neurons used today:\s*((?:\d[\d,]*)(?:\.\d+)?\s*[kKmM]?)\s*\/\s*((?:\d[\d,]*)(?:\.\d+)?\s*[kKmM]?)$/i);
  if(!m)return null;const p=parsePair(m[1]+' / '+m[2]);if(!p||p.limit!==10000)return null;return {...p,remaining:Math.max(0,p.limit-p.used)};
 }
-function permitted(sender){try{const u=new URL(sender.url);return sender.frameId===0&&u.origin===ORIGIN&&(u.pathname==='/cove/quotas'||u.pathname==='/cove/routing')}catch{return false;}}
-const api={ORIGIN,HOSTS,config,parsePair,parseGoogle,parseCloudflare,permitted};globalThis.CoveQuotaCore=api;if(typeof module!=='undefined')module.exports=api;
+function permitted(sender){try{const u=new URL(sender.url);return sender.frameId===0&&ORIGINS.has(u.origin)&&(u.pathname==='/cove/quotas'||u.pathname==='/cove/routing')}catch{return false;}}
+const api={ORIGINS,HOSTS,config,parsePair,parseGoogle,parseCloudflare,permitted};globalThis.CoveQuotaCore=api;if(typeof module!=='undefined')module.exports=api;
 })();

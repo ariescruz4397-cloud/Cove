@@ -105,43 +105,39 @@
 					<span class="badge warn">Browser verifier unavailable</span>
 				</div>
 				<div class="row">
-					<span class="badge {st?.engines?.claude?.available ? 'ok' : 'warn'}">Claude {st?.engines?.claude?.available ? 'ready' : 'unavailable'}</span>
+					<span class="badge {st?.engines?.claude?.available ? 'ok' : 'warn'}">Claude Code {st?.engines?.claude?.available ? 'ready' : 'unavailable'}</span>
 					<span class="badge {st?.engines?.codex?.available ? 'ok' : 'warn'}">Codex {st?.engines?.codex?.available ? 'ready' : 'unavailable'}</span>
 					<span class="badge {st?.engines?.opencode?.available ? 'ok' : 'warn'}">OpenCode {st?.engines?.opencode?.available ? 'ready' : 'unavailable'}</span>
 					<span class="badge {st?.engines?.antigravity?.available ? 'ok' : 'warn'}">Antigravity {st?.engines?.antigravity?.available ? 'ready' : 'unavailable'}</span>
 				</div>
-				{#if st?.engines?.claude && !st.engines.claude.available}
-					<small class="muted">Claude: {st.engines.claude.reason}</small>
-				{/if}
-				{#if st?.engines?.codex && !st.engines.codex.available}
-					<small class="muted">Codex: {st.engines.codex.reason}</small>
-				{/if}
+				{#each [['claude', 'Claude Code'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['antigravity', 'Antigravity']] as [engKey, engName]}
+					{#if st?.engines?.[engKey] && !st.engines[engKey].available}
+						<small class="muted">{engName}: {st.engines[engKey].reason}</small>
+					{/if}
+				{/each}
 				<small class="muted">{st?.provider?.label || ''}</small>
 			</section>
 
 			<section class="card">
 				<h2>Official CLI engine runtime</h2>
 				<p class="muted">
-					Claude Code and Codex run only via the official pinned CLI binaries inside a genuine Linux bubblewrap OS sandbox
+					Claude Code, Codex, OpenCode and Antigravity run only via pinned official CLI binaries inside a genuine Linux bubblewrap OS sandbox
 					(--unshare-net, private loopback relay to a per-job Unix gateway broker, read-only system/CLI mounts, CapEff=0, NoNewPrivs=1).
 					Custom HTTP tool loops are retired and never impersonate CLIs.
 				</p>
 				<ul class="list">
-					<li>
-						<span><strong>Claude Code</strong> <small class="mono muted">pinned {st?.cliEngines?.claude?.pinnedVersion || '2.1.358'}</small></span>
-						<span class="badge {st?.engines?.claude?.available ? 'ok' : 'warn'}">{st?.engines?.claude?.available ? 'available' : 'disabled'}</span>
-					</li>
-					<li>
-						<span><strong>Codex</strong> <small class="mono muted">pinned {st?.cliEngines?.codex?.pinnedVersion || '0.180.0'}</small></span>
-						<span class="badge {st?.engines?.codex?.available ? 'ok' : 'warn'}">{st?.engines?.codex?.available ? 'available' : 'disabled'}</span>
-					</li>
+					{#each [['claude', 'Claude Code', '2.1.358'], ['codex', 'Codex', '0.180.0'], ['opencode', 'OpenCode', '2.3.2'], ['antigravity', 'Antigravity', '1.6.4']] as [engKey, engName, defaultVer]}
+						<li>
+							<span><strong>{engName}</strong> <small class="mono muted">pinned {st?.cliEngines?.[engKey]?.pinnedVersion || defaultVer}</small></span>
+							<span class="badge {st?.engines?.[engKey]?.available ? 'ok' : 'warn'}">{st?.engines?.[engKey]?.available ? 'available' : 'disabled'}</span>
+						</li>
+					{/each}
 				</ul>
-				{#if st?.cliEngines?.claude && !st.cliEngines.claude.available}
-					<small class="muted">Claude Code: {st.cliEngines.claude.reason}</small>
-				{/if}
-				{#if st?.cliEngines?.codex && !st.cliEngines.codex.available}
-					<small class="muted">Codex: {st.cliEngines.codex.reason}</small>
-				{/if}
+				{#each [['claude', 'Claude Code'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['antigravity', 'Antigravity']] as [engKey, engName]}
+					{#if st?.cliEngines?.[engKey] && !st.cliEngines[engKey].available}
+						<small class="muted">{engName}: {st.cliEngines[engKey].reason}</small>
+					{/if}
+				{/each}
 				<small class="mono muted">Sandbox backend check: {st?.cliEngines?.claude?.checks?.osSandbox?.available ? 'bwrap verified' : (st?.cliEngines?.claude?.checks?.osSandbox?.reason || 'bwrap unavailable')}</small>
 			</section>
 

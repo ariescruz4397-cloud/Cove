@@ -6,16 +6,39 @@ async function save(s){await chrome.storage.local.set({[STORE]:s});}
 async function plan(){const s=await load();if(s.accounts.some(a=>a.auto&&!a.paused)){await chrome.alarms.create(ALARM,{delayInMinutes:10,periodInMinutes:10});}else await chrome.alarms.clear(ALARM);}
 function readGoogle(expected,projectName){
  const u=new URL(expected);
- if(location.origin!==u.origin||location.pathname!=='/rate-limit'||new URLSearchParams(location.search).get('project')!==u.searchParams.get('project'))return null;
+ if(location.origin!==u.origin||location.pathname!=='/rate-limit'||new URLSearchParams(location.search).get('project')!==u.searchParams.get('project'))return {reason:'Google Rate Limit URL or project ID changed.'};
  const visible=e=>e&&e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
- const selected=(x,t)=>(x.innerText||x.selectedOptions?.[0]?.textContent||'').trim().split('\n').some(v=>v.trim()===t);
+ const norm=x=>String(x||'').replace(/\s+/g,' ').trim();
+ // Match the selected value exactly, not a containing string or another project.
+ const selected=(x,t,ignoreCase=false)=>{
+  const eq=v=>ignoreCase?norm(v).toUpperCase()===norm(t).toUpperCase():norm(v)===norm(t);
+  if(eq(x.selectedOptions?.[0]?.textContent)||eq(x.innerText)||String(x.innerText||'').split('\n').some(eq))return true;
+  return [...x.querySelectorAll('*')].some(v=>visible(v)&&v.children.length===0&&eq(v.innerText||v.textContent));
+ };
  const boxes=[...document.querySelectorAll('[role="combobox"],select')].filter(visible);
- if(!boxes.some(x=>selected(x,projectName))||!boxes.some(x=>selected(x,'1 Day')))return null;
+ if(!boxes.some(x=>selected(x,projectName)))return {reason:'Selected Google project name does not match the saved mapping. Check the exact project name in Companion settings.'};
+ if(!boxes.some(x=>selected(x,'1 Day')))return {reason:'Google Rate Limit time range is not verified as 1 Day.'};
  for(const table of [...document.querySelectorAll('table,[role="table"]')].filter(visible).slice(0,6)){
- const matrix=[...table.querySelectorAll('tr,[role="row"]')].filter(visible).slice(0,150).map(row=>[...row.querySelectorAll('th,td,[role="columnheader"],[role="cell"]')].filter(visible).slice(0,16).map(cell=>(cell.innerText||'').trim().slice(0,130)));
- if(matrix.some(row=>['MODEL','RPM','TPM','RPD'].every(k=>row.some(c=>c.toUpperCase()===k))))return matrix;
- }return null;
+  const elements=[...table.querySelectorAll('tr,[role="row"]')].filter(visible).slice(0,150);
+  const labels=['MODEL','CATEGORY','RPM','TPM','RPD','CHARTS'];
+  const matrix=elements.map(row=>{
+   const cells=[...row.querySelectorAll('th,td,[role="columnheader"],[role="cell"]')].filter(visible).slice(0,16);
+   const headers=cells.map(cell=>labels.find(k=>selected(cell,k,true))||'');
+   if(['MODEL','RPM','TPM','RPD'].every(k=>headers.includes(k)))return headers;
+   return cells.map(cell=>(cell.innerText||'').trim().slice(0,130));
+  });
+  if(!matrix.some(row=>['MODEL','RPM','TPM','RPD'].every(k=>row.some(c=>c.toUpperCase()===k))))continue;
+  // Google collapses the rate-limit table by default. Expand only its own exact "See more" control.
+  for(let area=table.parentElement,depth=0;area&&depth<5;area=area.parentElement,depth++){
+   const more=[...area.querySelectorAll('button')].filter(b=>visible(b)&&!b.disabled&&selected(b,'See more'));
+   if(more.length===1){more[0].click();return {reason:'Expanding the Google model quota table.'};}
+   if(more.length>1)break;
+  }
+  return {matrix};
+ }
+ return {reason:'Google Rate Limit table headers were not recognized.'};
 }
+
 function readCloudflare(expected){
  if(location.origin+location.pathname.replace(/\/$/,'')!==expected)return null;
  const visible=e=>e&&e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible';
@@ -28,17 +51,17 @@ async function read(account){
  if(!await chrome.permissions.contains({origins:[C.HOSTS[a.provider]]}))throw Error('Dashboard permission not granted.');
  let tab;try{
  tab=await chrome.tabs.create({url:a.url,active:false});
- const end=Date.now()+22000;
+ const end=Date.now()+(a.provider==='google'?35000:22000);let lastReason='';
  while(Date.now()<end){
  try{
  const fn=a.provider==='google'?readGoogle:readCloudflare;
  const args=a.provider==='google'?[a.url,a.projectName]:[a.url];
  const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:fn,args});
- const rows=a.provider==='google'?C.parseGoogle(result):C.parseCloudflare(result);
+ if(a.provider==='google'&&result?.reason)lastReason=result.reason; const rows=a.provider==='google'?C.parseGoogle(result?.matrix):C.parseCloudflare(result); if(a.provider==='google'&&result?.matrix&&!rows.length)lastReason='Google returned a recognized table but no numeric quota readings yet.';
  if(a.provider==='google'?rows.length:!!rows)return {at:Date.now(),data:rows};
  }catch{}
  await new Promise(r=>setTimeout(r,800));
- }throw Error('No verified quota dashboard reading. Sign in or check the selected account.');
+ }throw Error(lastReason||'No verified quota dashboard reading. Sign in or check the selected account.');
  }finally{if(tab?.id!==undefined)await chrome.tabs.remove(tab.id).catch(()=>{});}
 }
 async function refresh(id=null){

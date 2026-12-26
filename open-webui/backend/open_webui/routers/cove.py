@@ -19,7 +19,7 @@ from fastapi.responses import PlainTextResponse, RedirectResponse, StreamingResp
 from pydantic import BaseModel
 
 from open_webui.cove.adapter import FccAdapterError, FccPrivateAdapter
-from open_webui.cove.config import COVE_ENGINES, ENGINE_LABELS, cove_data_root
+from open_webui.cove.config import COVE_ENGINES, ENGINE_LABELS, cove_data_root, cove_sandbox_timeout
 from open_webui.cove.paths import clean_relative_path, confined_path
 from open_webui.cove.service import CoveOrchestrator, CoveServiceError, static_preview_check
 from open_webui.cove.store import CoveWorkspaceStore
@@ -103,14 +103,16 @@ async def cove_status(
     orch: CoveOrchestrator = Depends(get_cove_orchestrator),
 ):
     st = await _call(adapter.admin_status())
-    activity = await _call(adapter.activity())
+    model_engines = st.get('engines') or {}
+    if not model_engines:
+        activity = await _call(adapter.activity())
+        model_engines = activity.get('engines') or {}
     store = orch.store
     mode_pref = {
         'chat': store.get_pref(user.id, 'chat'),
         'code': store.get_pref(user.id, 'code'),
     }
     selected_profile = mode_pref['chat'] or (st.get('selected') or {}).get('profile')
-    model_engines = activity.get('engines') or {}
     models_ready = int(st.get('modelsReady') or 0)
 
     def _cli_status_safe(eng: str) -> dict[str, Any]:
@@ -145,7 +147,7 @@ async def cove_status(
             'available': combined,
             'modelEligibilityReady': model_ok,
             'implementation': implementation,
-            **({'allowedProfiles': model_info.get('allowedProfiles', [])} if avail.get('engine') in ('opencode','antigravity') else {}),
+            'allowedProfiles': (model_info or {}).get('allowedProfiles', []),
             'reason': reason,
         }
 
@@ -205,15 +207,15 @@ async def cove_status(
 @router.get('/settings')
 async def cove_settings(user=Depends(get_verified_user)):
     return {
-        'limits': {'chatChars': 200000, 'bodyBytes': 1200000 * 10, 'uploads': 10, 'sandboxTimeoutSec': 10},
+        'limits': {'chatChars': 200000, 'bodyBytes': 1200000 * 10, 'uploads': 10, 'sandboxTimeoutSec': int(cove_sandbox_timeout())},
         'store': {
             'encrypted': False,
             'location': 'DATA_DIR/cove (workspace files + metadata JSON). Provider API keys are stored only by FCC managed .env, never in Open WebUI or browser storage.',
         },
         'rollback': (
-            'Stop both local servers. In free-claude-code/ run `git checkout 7ac42fb426c2a488036ff965f074b70a1710ab79`, '
-            'and in open-webui/ run `git checkout dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5` (or `git checkout main`), '
-            'and remove COVE_* and Cove OPENAI_API_BASE_URLS environment overrides. Only this lab folder is touched.'
+            'Stop only the staging Cove and Cove Router processes for this branch. Check out your previous verified Git commit '
+            '(e.g. baseline 57059d8) in the Cove repository, rebuild the frontend, and restore the isolated staging data directory '
+            'snapshot if needed. Do not modify production ports 4174/4175.'
         ),
         'engines': list(COVE_ENGINES),
     }
@@ -277,7 +279,7 @@ def _route_tables(routing: dict[str, Any]) -> dict[str, Any]:
     for m in routing.get('subscriptionModels') or []:
         if not m.get('ready') or not str(m.get('profile','')).startswith('cove:subscription:openai/'): continue
         prof=m['profile']; label=str(m['name'])+' · ChatGPT subscription'
-        chat_routes[prof]=label; code_routes[prof]=label
+        chat_routes[prof]=label
         profiles.append({'profile':prof,'kind':'subscription','model':m['id'],'label':label,'ready':True})
     out = dict(routing)
     out['chatRoutes'] = chat_routes
@@ -657,6 +659,25 @@ async def get_project_file(
         text, _ = orch.store.read_file_text(user.id, chat, name)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail='File not found in project workspace.') from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return PlainTextResponse(text, headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
+
+
+@router.get('/projects/checkpoint-file')
+async def get_checkpoint_file(
+    chat: str = Query(...),
+    checkpoint: str = Query(...),
+    name: str = Query(...),
+    user=Depends(get_verified_user),
+    orch: CoveOrchestrator = Depends(get_cove_orchestrator),
+):
+    if orch.store.get_project(user.id, chat) is None:
+        raise HTTPException(status_code=404, detail='Project not found.')
+    try:
+        text, _ = orch.store.read_checkpoint_file_text(user.id, chat, checkpoint, name)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail='File not found in the selected checkpoint.') from None
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     return PlainTextResponse(text, headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})

@@ -5,6 +5,7 @@ Cove route only when its provider family is explicitly supported and configured
 and the model passes a documented free-tier rule.
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -230,6 +231,14 @@ PROVIDER_LABELS.update({'custom_11111111111111111111111111111111': 'Google AI St
 
 
 
+# Private 4274 testing release. Never broaden admission from provider flags alone.
+TESTED_4274 = frozenset({
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-4-hydrogen",
+    "cloudflare/@cf/openai/gpt-oss-120b",
+})
+
+
 def evaluate_route(
     settings: Settings,
     ref: str,
@@ -241,14 +250,20 @@ def evaluate_route(
     provider_id, sep, model_id = ref.partition("/")
     public_provider = fcc_to_public_provider(provider_id)
     custom_def = settings.custom_provider(provider_id) if sep else None
+    raw_relay_url = os.environ.get("COVE_GUARDED_RELAY_BASE_URL", "").strip().rstrip("/")
+    live_enabled = os.environ.get("COVE_LIVE_PROVIDERS", "false").strip().lower() == "true"
+    # Never implicitly trust the occupied default relay port (8082) outside explicit live mode.
+    expected_relay_url = raw_relay_url or ("http://127.0.0.1:8082/v1" if live_enabled else "")
     is_custom_local = (
-        custom_def is not None
+        bool(expected_relay_url)
+        and custom_def is not None
         and provider_id.startswith("custom_")
         and provider_id != "custom_"
         and bool(getattr(custom_def, "base_url", None))
         and provider_id in GUARDED_RELAY_MODELS
         and model_id in GUARDED_RELAY_MODELS[provider_id]
-        and str(custom_def.base_url).rstrip("/") == "http://127.0.0.1:8082/v1"
+        and is_loopback_base_url(str(custom_def.base_url))
+        and str(custom_def.base_url).rstrip("/") == expected_relay_url
     )
     is_custom_local = is_custom_local or (custom_def is not None and admitted_account(custom_def, store.provider_state(provider_id), model_id))
     supported = (provider_id in PUBLIC_TO_FCC_PROVIDER.values()) or is_custom_local
@@ -321,6 +336,10 @@ def evaluate_route(
             free = True
             free_basis = "existing-guarded-free-provider-relay" if is_custom_local else "local-loopback-openai-compatible"
 
+    if provider_id != "llamacpp" and ref not in TESTED_4274:
+        free, free_basis = False, "none"
+        reason = "Outside the 4274 free testing allowlist."
+
     if not reason and free and not configured:
         reason = "Provider credentials/configuration are not present."
     elif not reason and free and configured:
@@ -359,7 +378,8 @@ def check_engine_model(
 ) -> tuple[bool, str, str]:
     """Validate explicit engine-model pairing; never substitutes either one."""
     if engine not in SUPPORTED_ENGINES:
-        return False, "UNSUPPORTED_ENGINE", f"Engine '{engine}' is not one of chat, claude, codex."
+        allowed = ", ".join(sorted(SUPPORTED_ENGINES))
+        return False, "UNSUPPORTED_ENGINE", f"Engine '{engine}' is not one of {allowed}."
     if not eligibility.supported_provider:
         return False, "UNSUPPORTED_PROVIDER", eligibility.reason
     if not eligibility.free:

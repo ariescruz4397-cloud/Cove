@@ -24,7 +24,7 @@ export const COVE_NAV: CoveNavItem[] = [
 		id: 'code',
 		label: 'Code',
 		title: 'Code',
-		subtitle: 'Isolated Claude Code and Codex engines on explicit free routes',
+		subtitle: 'Isolated Claude Code, Codex, OpenCode and Antigravity engines on explicit free routes',
 		icon: 'code',
 		href: '/cove/code'
 	},
@@ -112,4 +112,12 @@ export function showCoveToast(message: string) {
 	if (browser) {
 		toastTimer = setTimeout(() => coveToastMessage.set(null), 4200);
 	}
+}
+
+export function lastEngine(user?: string): CoveCodeEngine {
+    try {
+        const saved = user && browser && localStorage.getItem('cove.engine.v2:' + user);
+        if (isCodeEngine(saved)) return saved;
+    } catch { /* Storage may be blocked. */ }
+    return 'claude';
 }

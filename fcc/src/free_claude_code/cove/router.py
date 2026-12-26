@@ -45,7 +45,7 @@ class CoveModelRouter(ModelRouter):
             raise InvalidRequestError(f"Unknown provider in reference: {ref}")
         return self._target(provider_id, model_id)
 
-    def _ordered_combo_targets(self, combo_id: str, combo: dict) -> tuple[ProviderModelTarget, ...]:
+    def _ordered_combo_targets(self, combo_id: str, combo: dict, engine: str | None = None) -> tuple[ProviderModelTarget, ...]:
         raw_targets = list(combo.get("targets") or [])
         refs = [
             str(t.get("model") if isinstance(t, dict) else t)
@@ -56,7 +56,7 @@ class CoveModelRouter(ModelRouter):
 
         ready: list[ProviderModelTarget] = []
         skipped: list[str] = []
-        for ref in refs:
+        for ref in dict.fromkeys(refs):
             if not ref or ref == "None":
                 continue
             el = self._service.eligibility_for(ref, self._settings)
@@ -65,7 +65,12 @@ class CoveModelRouter(ModelRouter):
                 raise InvalidRequestError(
                     f"Combo '{combo_id}' includes non-free or unsupported target '{ref}'; refusing to route."
                 )
-            if not el.ready:
+            if engine:
+                from free_claude_code.cove.policy import check_engine_model
+                if not check_engine_model(engine, el)[0]:
+                    skipped.append(ref)
+                    continue
+            if not el.ready or self._service.is_cooled_down(ref):
                 skipped.append(ref)
                 continue
             ready.append(self._target_for_ref(ref))
@@ -81,15 +86,7 @@ class CoveModelRouter(ModelRouter):
         else:
             ordered = ready
 
-        fresh = [
-            t for t in ordered
-            if not self._service.is_cooled_down(t.provider_model_ref)
-        ]
-        if not fresh:
-            raise InvalidRequestError(
-                f"Combo '{combo_id}' has no ready free target outside local cooldown. Retry after cooldown or choose another verified route."
-            )
-        ordered_targets = fresh if fallback_enabled else fresh[:1]
+        ordered_targets = ordered if fallback_enabled else ordered[:1]
         trace_event(
             stage="routing",
             event="cove.combo.resolved",
@@ -102,7 +99,7 @@ class CoveModelRouter(ModelRouter):
         )
         return tuple(ordered_targets)
 
-    def resolve(self, claude_model_name: str) -> ResolvedModelRoute:
+    def resolve(self, claude_model_name: str, *, engine: str | None = None) -> ResolvedModelRoute:
         kind, ident = route_kind(claude_model_name.strip())
         if kind == "subscription":
             if not self._service.subscription_model_allowed(ident):
@@ -113,7 +110,7 @@ class CoveModelRouter(ModelRouter):
             combo = self._service.store.get_combo(ident)
             if combo is None or not combo.get("enabled", True):
                 raise InvalidRequestError(f"Cove free combo '{ident}' does not exist or is disabled.")
-            ordered = self._ordered_combo_targets(ident, combo)
+            ordered = self._ordered_combo_targets(ident, combo, engine)
             primary = ordered[0]
             fallbacks = tuple(
                 ProviderModelCandidate(target=t) for t in ordered[1:]
@@ -141,6 +138,8 @@ class CoveModelRouter(ModelRouter):
         if not el.capabilities.get("chat"):
             raise InvalidRequestError(f"Model '{ref}' is not a chat model.")
 
+        if self._service.is_cooled_down(ref):
+            raise InvalidRequestError("Pinned free model is cooling down. Retry later or select another route.")
         primary = self._target_for_ref(ref)
         return ResolvedModelRoute(
             original_model=claude_model_name,

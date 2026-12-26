@@ -23,12 +23,12 @@
 		<a class="cove-side-item" href={projects.href} aria-current={$page.url.pathname === projects.href ? 'page' : undefined} on:click={handleClick}>
 			<svg class="cove-icon" aria-hidden="true"><use href="#i-folder"></use></svg><span>Projects</span>
 		</a>
-		<a class="cove-side-item" href="/?coveEngine=claude" on:click={handleClick}>
+		<a class="cove-side-item" href="/?coveEngine=code" on:click={handleClick}>
 			<svg class="cove-icon" aria-hidden="true"><use href="#i-code"></use></svg><span>New code build</span>
 		</a>
 		<button class="cove-side-item cove-router-toggle" type="button" aria-expanded={routerOpen} on:click={() => routerOpen = !routerOpen}>
 			<svg class="cove-icon" aria-hidden="true"><use href="#i-route"></use></svg><span>Cove Router</span>
-			<span class="cove-side-dot {routerReady === true ? 'ok' : routerReady === false ? 'warn' : ''}" title={routerReady === null ? 'Checking' : routerReady ? 'Free routes ready' : 'Unavailable'}></span>
+			<span class="cove-side-dot {routerReady === true ? 'ok' : routerReady === false ? 'warn' : ''}" title={routerReady === null ? 'Checking' : routerReady ? 'Router connected' : 'Unavailable'}></span>
 			<span aria-hidden="true">{routerOpen ? '▾' : '▸'}</span>
 		</button>
 		{#if routerOpen}

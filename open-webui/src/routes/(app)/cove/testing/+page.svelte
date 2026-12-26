@@ -282,17 +282,16 @@
 				<small class="muted">{activity?.provider?.label || 'Provider status unknown.'}</small>
 				<div class="row">
 					<span class="badge {status?.engines?.chat?.available ? 'ok' : 'crit'}">Ordinary Chat {status?.engines?.chat?.available ? 'ready' : 'unavailable'}</span>
-					<span class="badge {activity?.engines?.claude?.available ? 'ok' : 'warn'}">Claude engine {activity?.engines?.claude?.available ? 'ready' : 'unavailable'}</span>
-					<span class="badge {activity?.engines?.codex?.available ? 'ok' : 'warn'}">Codex engine {activity?.engines?.codex?.available ? 'ready' : 'unavailable'}</span>
+					<span class="badge {status?.engines?.claude?.available ? 'ok' : 'warn'}">Claude Code {status?.engines?.claude?.available ? 'ready' : 'unavailable'}</span>
+					<span class="badge {status?.engines?.codex?.available ? 'ok' : 'warn'}">Codex {status?.engines?.codex?.available ? 'ready' : 'unavailable'}</span>
 					<span class="badge {status?.engines?.opencode?.available ? 'ok' : 'warn'}">OpenCode {status?.engines?.opencode?.available ? 'ready' : 'unavailable'}</span>
 					<span class="badge {status?.engines?.antigravity?.available ? 'ok' : 'warn'}">Antigravity {status?.engines?.antigravity?.available ? 'ready' : 'unavailable'}</span>
 				</div>
-				{#if !activity?.engines?.claude?.available}
-					<small class="muted">Claude: {activity?.engines?.claude?.reason || 'No ready tool-capable free model configured.'}</small>
-				{/if}
-				{#if !activity?.engines?.codex?.available}
-					<small class="muted">Codex: {activity?.engines?.codex?.reason || 'No ready tool-capable free model configured.'}</small>
-				{/if}
+				{#each [['claude', 'Claude Code'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['antigravity', 'Antigravity']] as [engKey, engName]}
+					{#if status?.engines?.[engKey] && !status.engines[engKey].available}
+						<small class="muted">{engName}: {status.engines[engKey].reason || 'Unavailable.'}</small>
+					{/if}
+				{/each}
 				<div class="callout">
 					Browser interaction on previews is labelled <code>unverified_no_browser</code> unless a real headless browser run is performed. Offline preview checks verify entry and local asset paths only.
 				</div>

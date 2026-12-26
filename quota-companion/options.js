@@ -32,7 +32,7 @@ async function render(){const s=await msg({op:'settings'});if(s.error){status(s.
 const root=$('accounts');root.replaceChildren();
 for(const a of s.accounts){const box=el('article'),header=el('strong',a.label+' · '+a.provider),detail=el('small',a.paused?'Paused: '+(a.error||'manual pause'):a.auto?'Automatic refresh enabled':'One-click only');const actions=el('div'),refresh=el('button','Refresh now'),toggle=el('button',a.auto&&!a.paused?'Turn off automatic refresh':'Enable automatic refresh'),remove=el('button','Remove mapping');
 refresh.onclick=async()=>{refresh.disabled=true;status('Reading the selected provider dashboard…');const r=await msg({op:'refresh',id:a.id});status(r.error||'Refresh finished.');await render();};toggle.onclick=async()=>{const r=await msg({op:'toggle',id:a.id,auto:!(a.auto&&!a.paused)});status(r.error||'Refresh preference saved.');await render();};remove.onclick=async()=>{if(confirm('Remove this dashboard mapping and its locally stored snapshot?')){await msg({op:'remove',id:a.id});await render();}};
-actions.append(refresh,toggle,remove);box.append(header,detail,actions);root.append(box);}
+actions.append(refresh,toggle,remove);box.append(header);if(a.provider==='google')box.append(el('small','Selected project: '+a.projectName));box.append(detail,actions);root.append(box);}
 }
 $('form').onsubmit=async ev=>{ev.preventDefault();try{const account=C.config({provider:provider.value,label:$('label').value,url:$('url').value,projectName:$('project').value,auto:$('auto').checked});
 const allowed=await chrome.permissions.request({origins:[C.HOSTS[account.provider]]});if(!allowed){status('Permission was declined. No mapping saved.');return;}

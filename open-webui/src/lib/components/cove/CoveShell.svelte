@@ -54,7 +54,7 @@
 		<div class="cove-top-meta">
 			<span class="chip" title="Cove Router status">
 				<span class="dot {routerReady ? 'ok' : 'warn'}"></span>
-				{routerReady === null ? 'Checking' : routerReady ? 'Free routes ready' : 'Router unavailable'}
+				{routerReady === null ? 'Checking' : routerReady ? 'Router connected' : 'Router unavailable'}
 			</span>
 			{#if providerMode && providerMode !== 'live'}<span class="chip muted">{providerMode} mode</span>{/if}
 			<button

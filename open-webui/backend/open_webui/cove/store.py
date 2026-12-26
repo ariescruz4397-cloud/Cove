@@ -214,13 +214,42 @@ class CoveWorkspaceStore:
                 'text': str(message.get('text') or ''),
                 'time': utc_now_iso(),
             }
-            for optional in ('error', 'model', 'engine', 'tools', 'failureKind', 'uploads', 'codeStatus', 'validation', 'attemptedModels', 'handoffs', 'executionMode', 'cliVersion', 'fixture'):
+            for optional in ('error', 'model', 'modelRequested', 'engine', 'tools', 'failureKind', 'uploads', 'codeStatus', 'validation', 'attemptedModels', 'handoffs', 'executionMode', 'cliVersion', 'fixture'):
                 if message.get(optional) is not None:
                     msg[optional] = message[optional]
             rec['messages'] = (rec.get('messages') or [])[-(MAX_MESSAGES - 1):] + [msg]
             rec['updated_at'] = utc_now_iso()
             self._save_locked()
             return msg
+
+    def _count_files_fast(self, owner_id: str, project_id: str, limit: int = 2000) -> int:
+        workspace = self.workspace_dir(owner_id, project_id)
+        if not workspace.is_dir():
+            return 0
+        count = 0
+        stack = [workspace]
+        while stack and count < limit:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name in BLOCKED_PARTS or name.startswith('.env'):
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                count += 1
+                                if count >= limit:
+                                    return count
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return count
 
     def list_projects(self, owner_id: str, mode: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -229,7 +258,7 @@ class CoveWorkspaceStore:
                 if rec.get('owner_id') == owner_id and not rec.get('deleted_at') and (mode is None or rec.get('mode') == mode)
             ]
             items.sort(key=lambda r: str(r.get('updated_at')), reverse=True)
-            return [
+            rows = [
                 {
                     'id': r['id'],
                     'title': r.get('title'),
@@ -239,10 +268,13 @@ class CoveWorkspaceStore:
                     'busy': bool(r.get('busy')),
                     'entry': r.get('entry'),
                     'updatedAt': r.get('updated_at'),
-                    'fileCount': len(self.list_files(owner_id, r['id'])),
                 }
                 for r in items
             ]
+        # Count workspace files outside the global metadata lock to avoid blocking concurrent requests.
+        for row in rows:
+            row['fileCount'] = self._count_files_fast(owner_id, row['id'])
+        return rows
 
     def delete_project(self, owner_id: str, project_id: str) -> bool:
         with self._lock:
@@ -305,6 +337,14 @@ class CoveWorkspaceStore:
                 'status': 'running',
                 'started_at': utc_now_iso(),
             }
+            if len(self._state['jobs']) > 1000:
+                finished = [
+                    (k, v) for k, v in self._state['jobs'].items()
+                    if v.get('status') != 'running'
+                ]
+                finished.sort(key=lambda kv: str(kv[1].get('started_at', '')))
+                for k, _ in finished[: max(0, len(self._state['jobs']) - 800)]:
+                    self._state['jobs'].pop(k, None)
             self._save_locked()
             return job_id, True
 
@@ -368,6 +408,19 @@ class CoveWorkspaceStore:
         target = confined_path(workspace, name, must_exist=True)
         size = target.stat().st_size
         raw = target.read_bytes()[:MAX_FILE_BYTES]
+        return raw.decode('utf-8', errors='replace'), size
+
+    def read_checkpoint_file_text(self, owner_id: str, project_id: str, rev: str, name: str, *, max_bytes: int = 200_000) -> tuple[str, int]:
+        if not rev or rev == 'current':
+            raise ValueError('An explicit saved checkpoint revision is required.')
+        base = self.snapshot_base_dir(owner_id, project_id, rev)
+        target = confined_path(base, name, must_exist=True)
+        size = target.stat().st_size
+        if size > max_bytes:
+            raise ValueError(f'Checkpoint file exceeds the {max_bytes // 1000} KB text comparison limit.')
+        raw = target.read_bytes()
+        if b'\x00' in raw:
+            raise ValueError('Binary files cannot be compared as text.')
         return raw.decode('utf-8', errors='replace'), size
 
     def read_file_bytes(self, owner_id: str, project_id: str, name: str, base: Path | None = None) -> tuple[bytes, str]:
@@ -465,11 +518,16 @@ class CoveWorkspaceStore:
             dest = dst.joinpath(*rel.parts)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(p, dest)
-            data = dest.read_bytes()
+            h = hashlib.sha256()
+            size = 0
+            with open(dest, 'rb') as fh:
+                for chunk in iter(lambda: fh.read(262144), b''):
+                    h.update(chunk)
+                    size += len(chunk)
             manifest.append({
                 'name': rel.as_posix(),
-                'size': len(data),
-                'sha256': hashlib.sha256(data).hexdigest(),
+                'size': size,
+                'sha256': h.hexdigest(),
             })
         return manifest
 
@@ -532,6 +590,40 @@ class CoveWorkspaceStore:
     def latest_checkpoint_rev(self, owner_id: str, project_id: str) -> str | None:
         cps = (self.get_project(owner_id, project_id) or {}).get('checkpoints') or []
         return str(cps[-1]['rev']) if cps else None
+
+    def recover_missing_files(self, owner_id: str, project_id: str, rev: str) -> None:
+        """Resume from the pinned revision without overwriting newer workspace edits."""
+        manifest = self.checkpoint_manifest(owner_id, project_id, rev)
+        if not manifest or manifest.get('rev') != rev:
+            raise ValueError('The resume checkpoint is unavailable.')
+        base = self.snapshot_base_dir(owner_id, project_id, rev)
+        workspace = self.workspace_dir(owner_id, project_id)
+        missing = []
+        for item in manifest['files']:
+            name = clean_relative_path(item['name'])
+            dest = confined_path(workspace, name)
+            if dest.exists():
+                if not dest.is_file():
+                    raise ValueError('Checkpoint path conflict.')
+                continue
+            source = confined_path(base, name, must_exist=True)
+            with source.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != item['sha256']:
+                    raise ValueError('Checkpoint integrity check failed.')
+            missing.append((source, dest))
+        for source, dest in missing:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+                tmp = Path(out.name)
+            try:
+                shutil.copyfile(source, tmp)
+                # Publish only if an edit has not won the race.
+                if os.name == 'nt':
+                    os.rename(tmp, dest)  # Windows rename rejects an existing destination.
+                else:
+                    os.link(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def restore_checkpoint(self, owner_id: str, project_id: str, rev: str) -> list[dict[str, Any]]:
         base = self.snapshot_base_dir(owner_id, project_id, rev)

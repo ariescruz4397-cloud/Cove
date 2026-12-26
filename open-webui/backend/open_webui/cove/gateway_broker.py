@@ -202,6 +202,16 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                 self._deny(400, "INVALID_JSON_BODY", "Request body must be a JSON object.")
                 return
 
+            normalized = parsed
+            if b.engine_header == "claude" and path == "/v1/messages":
+                normalized = normalize_claude_system(parsed)
+            elif b.engine_header == "codex" and path == "/v1/responses":
+                normalized = normalize_codex_request(parsed)
+            if normalized is not parsed:
+                body = json.dumps(normalized, ensure_ascii=False).encode("utf-8")
+                if len(body) > b.max_body_bytes:
+                    self._deny(413, "BODY_TOO_LARGE", "Normalized message exceeds the request limit.")
+                    return
             if gemini_route is not None:
                 if "model" in parsed:
                     self._deny(400,"INVALID_JSON_BODY","Gemini model must be pinned by the broker."); return
@@ -259,7 +269,7 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                         break
             except (OSError, http.client.HTTPException) as exc:
                 with b.lock:
-                    b.upstream_statuses.append(502)
+                    b.upstream_statuses.append(0)  # Local broker failure, no upstream response.
                     b.upstream_statuses = b.upstream_statuses[-20:]
                 # Never leak token in exception string; type name only.
                 self._send_json(502, {
@@ -277,6 +287,48 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                     pass
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+
+def normalize_codex_request(payload: dict) -> dict:
+    """Limit optional Codex tools to the workspace shell for function-only routes."""
+    if not str(payload.get("model", "")).startswith(("cove:model:gemini/", "cove:model:cloudflare/")):
+        return payload
+    tools = payload.get("tools")
+    if (payload.get("tool_choice", "auto") != "auto" or not isinstance(tools, list)
+            or not all(isinstance(t, dict) for t in tools)):
+        return payload
+    shell = [t for t in tools if t.get("type") == "function"
+             and t.get("name") in ("exec_command", "write_stdin")]
+    if not any(t["name"] == "exec_command" for t in shell):
+        return payload
+    result = dict(payload, tools=shell)
+    # These are client hints. Preserve instructions, strictness, tool history
+    # and concurrency controls exactly, including when FCC must reject them.
+    result.pop("client_metadata", None)
+    result.pop("prompt_cache_key", None)
+    return result
+
+
+def normalize_claude_system(payload: dict) -> dict:
+    """Adapt Claude Code's inline text system messages to FCC's Messages schema."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        return payload
+    inline = [m for m in messages if m.get("role") == "system"]
+    if not inline:
+        return payload
+    blocks = []
+    for content in [payload.get("system", []), *(m.get("content") for m in inline)]:
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list) or not all(
+            isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+            for b in content
+        ):
+            return payload  # Let FCC reject malformed or non-text history.
+        blocks.extend(content)
+    return {**payload, "system": blocks,
+            "messages": [m for m in messages if m.get("role") != "system"]}
 
 
 class ScopedGatewayBroker:

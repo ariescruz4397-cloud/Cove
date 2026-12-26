@@ -221,13 +221,17 @@ export function friendlyCoveText(value: unknown): string {
 export function coveFailureSummary(value: unknown): string {
   const text=friendlyCoveText(value);
   if (/429|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(text)) return 'Free quota reached. Wait for the quota to reset or choose another free model.';
+  if (/max_output_tokens|output token limit|maximum output tokens|empty\/truncated/i.test(text)) return 'Stopped at the model output token limit before finishing. Try a model with a higher output limit or split the task into smaller steps.';
+  if (/401|403|unauthorized|invalid api key|authentication/i.test(text)) return 'Provider authentication failed. Check the connected free-tier account or key in Cove Router.';
   if (/503|temporarily unavailable|overload/i.test(text)) return 'This model is temporarily unavailable. Choose another free model or retry later.';
+  if (/timed out|timeout|ETIMEDOUT/i.test(text)) return 'The request timed out before finishing. Retry or choose a faster free model.';
   return text.slice(0,350);
 }
 
 export function failureKindLabel(kind: string): string {
 	const labels: Record<string, string> = {
 		quota: 'Free quota / rate limit',
+		token_limit: 'Output token limit',
 		auth: 'Provider authentication',
 		eligibility: 'Route eligibility',
 		model_defect: 'Model/tool defect',

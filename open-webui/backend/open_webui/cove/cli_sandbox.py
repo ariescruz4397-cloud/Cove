@@ -217,6 +217,28 @@ def main():
         sys.stderr.write("COVE_SANDBOX_REFUSED: capabilities could not be dropped (CapEff=" + capeff + ")\n")
         sys.exit(90)
 
+    if spec.get("engine") == "codex":
+        # Codex nests bwrap inside the worker. It requires these paths even
+        # for non-interactive commands. Never import host devices. This is
+        # bounded per-job scratch, not POSIX character device emulation.
+        with open("/dev/null", "xb"):
+            pass
+        with open("/dev/zero", "xb") as zeros:
+            zeros.truncate(1024 * 1024)
+        os.chmod("/dev/zero", 0o400)
+        for path in ("/dev/full", "/dev/tty"):
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0))
+
+        def feed_entropy(fd):
+            while True:
+                os.write(fd, os.urandom(4096))
+
+        for path in ("/dev/random", "/dev/urandom"):
+            os.mkfifo(path, 0o600)
+            fd = os.open(path, os.O_RDWR)
+            os.chmod(path, 0o400)
+            threading.Thread(target=feed_entropy, args=(fd,), daemon=True).start()
+
     ls, state, port = start_relay()
     port_s = str(port)
 
@@ -546,7 +568,8 @@ def collect_workspace_files(stage_dir: Path, dst_workspace: Path, staged_initial
             total_bytes += len(data)
 
     removed = 0
-    for rel in sorted(staged_initial - present):
+    # A skipped, unsafe or oversized replacement is not a confirmed deletion.
+    for rel in sorted(staged_initial - present) if not skipped else ():
         try:
             if _is_blocked_rel(rel):
                 continue
@@ -600,7 +623,7 @@ def build_bwrap_argv(
         *system_root_mounts(),
         "--proc", "/proc",
         "--tmpfs", "/tmp",
-        "--tmpfs", "/dev",
+        "--size", "2097152", "--tmpfs", "/dev",
     ]
     argv += [
         "--tmpfs", "/etc",
