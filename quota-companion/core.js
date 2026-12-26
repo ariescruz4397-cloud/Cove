@@ -44,5 +44,35 @@ function parseCloudflare(text){
  if(!m)return null;const p=parsePair(m[1]+' / '+m[2]);if(!p||p.limit!==10000)return null;return {...p,remaining:Math.max(0,p.limit-p.used)};
 }
 function permitted(sender){try{const u=new URL(sender.url);return sender.frameId===0&&ORIGINS.has(u.origin)&&(u.pathname==='/cove/quotas'||u.pathname==='/cove/routing')}catch{return false;}}
-const api={ORIGINS,HOSTS,config,parsePair,parseGoogle,parseCloudflare,permitted};globalThis.CoveQuotaCore=api;if(typeof module!=='undefined')module.exports=api;
+/* Match only exact provider model IDs from the active Cove free catalog.
+   Route prefixes on guarded relays are not part of the provider model ID. */
+const modelKey=s=>norm(s).toLowerCase().replace(/[\s-]+/g,'-');
+function approvedCatalog(routing){
+ if(!routing||routing.freeOnly!==true||!Array.isArray(routing.models))return null;
+ const google=new Set(), providers=new Set();
+ for(const m of routing.models){
+  if(!m||m.free!==true||m.ready!==true||typeof m.model!=='string')continue;
+  if(m.provider==='google'){
+   const id=m.model.split('/').pop();
+   if(/^(gemini|gemma)-[a-z0-9.-]+$/i.test(id)){google.add(modelKey(id));providers.add('google');}
+  }else if(m.provider==='cloudflare')providers.add('cloudflare');
+ }
+ return {google,providers};
+}
+function approvedGoogleRows(rows,catalog){
+ if(!catalog||!Array.isArray(rows))return [];
+ return rows.filter(v=>v&&typeof v.name==='string'&&catalog.google.has(modelKey(v.name)));
+}
+async function fetchApprovedCatalog(origin,fetcher=globalThis.fetch){
+ // Same-origin browser session only: no reading, storing or forwarding auth tokens or cookies.
+ if(!ORIGINS.has(origin))return null;
+ try{
+  const response=await fetcher(origin+'/api/v1/cove/routing',{
+   method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',
+   headers:{Accept:'application/json'},signal:AbortSignal.timeout(8000)
+  });
+  return response.ok?approvedCatalog(await response.json()):null;
+ }catch{return null;}
+}
+const api={ORIGINS,HOSTS,config,parsePair,parseGoogle,parseCloudflare,permitted,approvedCatalog,approvedGoogleRows,fetchApprovedCatalog};globalThis.CoveQuotaCore=api;if(typeof module!=='undefined')module.exports=api;
 })();

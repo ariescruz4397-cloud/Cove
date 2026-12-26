@@ -8,3 +8,5 @@ Cove Quota Companion (private review edition)
 The Chrome Web Store is not involved in this private free edition. No browser policies are modified.
 
 Version 1.1.0: select a provider, Open official dashboard, choose the account or project and the Usage/Rate limits page, return to settings and select Use selected dashboard. Approve its read-only permission; then save. Existing mappings are retained.
+
+Version 1.1.4: Google quota rows follow the current Cove free-only ready model catalog. Cloudflare remains a shared account allocation. Catalog reads use the browser's existing same-origin session and never collect authentication data. If the catalog cannot be verified, quota rows are hidden.
