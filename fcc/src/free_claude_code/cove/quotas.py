@@ -186,6 +186,19 @@ def read_published_quota(provider, path=None):
     except (OSError,ValueError,TypeError,AttributeError):
         return None
 
+def openrouter_daily_counter(data):
+    """Return only the provider-reported free request quota, not spending credits."""
+    if not isinstance(data, dict) or data.get("is_free_tier") is not True or type(data.get("limit")) not in (int, float) or data.get("limit") != 0:
+        return None
+    q = data.get("free_model_daily_requests")
+    if not isinstance(q, dict):
+        return None
+    used, limit, remaining = (q.get(k) for k in ("used", "limit", "remaining"))
+    if any(type(v) is not int or v < 0 for v in (used, limit, remaining)) or limit <= 0 or remaining != max(0, limit-used):
+        return None
+    return {"used": used, "limit": limit, "remaining": remaining}
+
+
 class QuotaCollector:
     """Combines observed response headers and explicit provider quota endpoints."""
 
@@ -209,6 +222,7 @@ class QuotaCollector:
         client_factory: HttpClientFactory | None = None,
     ) -> dict[str, Any]:
         """Fetch OpenRouter's official /api/v1/key meter (only in live mode)."""
+        self._openrouter_key_info = None  # Never show stale success after failed refresh.
         if not live_allowed:
             return {
                 "updated": False,
@@ -221,11 +235,13 @@ class QuotaCollector:
         import httpx
 
         base_url = (ps.base_url or "https://openrouter.ai/api/v1").rstrip("/")
+        if base_url != "https://openrouter.ai/api/v1":
+            return {"updated": False, "reason": "Only the official OpenRouter key endpoint is supported."}
         close_client = False
         if client_factory is not None:
             client = client_factory()
         else:
-            client = httpx.AsyncClient(timeout=10.0)
+            client = httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False)
             close_client = True
         try:
             resp = await client.get(
@@ -244,6 +260,7 @@ class QuotaCollector:
                 "limit_remaining": data.get("limit_remaining"),
                 "is_free_tier": data.get("is_free_tier"),
                 "rate_limit": rate_limit,
+                "daily": openrouter_daily_counter(data),
                 "fetched_at": utc_now_iso(),
             }
             return {"updated": True, "fetched_at": self._openrouter_key_info["fetched_at"]}
@@ -312,22 +329,24 @@ class QuotaCollector:
             if public_key == "open_router" and self._openrouter_key_info is not None:
                 info = self._openrouter_key_info
                 rpm = (info.get("rate_limit") or {}) if isinstance(info.get("rate_limit"), dict) else {}
+                daily = info.get("daily")
                 items.append({
                     **base_item,
-                    "kind": "openrouter",
-                    "availability": "reported",
-                    "unit": "credits",
-                    "used": info.get("usage"),
-                    "limit": info.get("limit"),
+                    "kind": "openrouter" if daily else "unavailable",
+                    "availability": "reported" if daily else "unknown",
+                    "unit": "requests/day" if daily else None,
+                    **(daily or {}),
                     "source": "openrouter-get-/api/v1/key",
                     "fetchedAt": info.get("fetched_at") or now,
+                    "stale": (datetime.now(UTC) - datetime.fromisoformat(info["fetched_at"])).total_seconds() > 600,
                     "counters": {
-                        "limit_remaining": info.get("limit_remaining"),
+                        "credit_limit": info.get("limit"),
+                        "credit_remaining": info.get("limit_remaining"),
                         "is_free_tier": info.get("is_free_tier"),
                         "rate_limit_requests": rpm.get("requests"),
                         "rate_limit_interval": rpm.get("interval"),
                     },
-                    "detail": "Reported by OpenRouter /api/v1/key. Token/RPD breakdowns are shown only if separately reported.",
+                    "detail": "Provider-reported free-model daily requests, not credit balance." if daily else "OpenRouter did not report a valid free-model daily request counter. Nothing estimated.",
                 })
                 continue
 
