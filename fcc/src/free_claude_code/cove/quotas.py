@@ -89,6 +89,10 @@ def parse_rate_headers(
     rpd_remaining = _to_number(
         pick("x-ratelimit-remaining-requests-day", "x-daily-ratelimit-remaining-requests", "x-ratelimit-remaining-rpd")
     )
+    # Groq uses its generic requests headers for the daily window, not RPM.
+    if provider == "groq":
+        rpd_limit, rpd_remaining = rpm_limit, rpm_remaining
+        rpm_limit = rpm_remaining = None
     reset_after = pick(
         "x-ratelimit-reset-requests",
         "x-ratelimit-reset-tokens",
@@ -186,12 +190,29 @@ def read_published_quota(provider, path=None):
     except (OSError,ValueError,TypeError,AttributeError):
         return None
 
+def openrouter_daily_counter(data):
+    if not isinstance(data, dict) or data.get("is_free_tier") is not True or type(data.get("limit")) not in (int, float) or data.get("limit") != 0:
+        return None
+    q = data.get("free_model_daily_requests")
+    if not isinstance(q, dict):
+        return None
+    used, limit, remaining = (q.get(k) for k in ("used", "limit", "remaining"))
+    if any(type(v) is not int or v < 0 for v in (used, limit, remaining)) or limit <= 0 or remaining != max(0, limit-used):
+        return None
+    return {"used": used, "limit": limit, "remaining": remaining}
+
+
 class QuotaCollector:
     """Combines observed response headers and explicit provider quota endpoints."""
 
     def __init__(self) -> None:
         self._observed: dict[str, dict[str, Any]] = {}
         self._openrouter_key_info: dict[str, Any] | None = None
+
+    def clear_provider(self, public_provider: str) -> None:
+        self._observed.pop(public_provider, None)
+        if public_provider == "open_router":
+            self._openrouter_key_info = None
 
     def record_headers(
         self, public_provider: str, headers: Mapping[str, str], model: str | None = None
@@ -209,6 +230,7 @@ class QuotaCollector:
         client_factory: HttpClientFactory | None = None,
     ) -> dict[str, Any]:
         """Fetch OpenRouter's official /api/v1/key meter (only in live mode)."""
+        self._openrouter_key_info = None  # No stale read after a failed refresh.
         if not live_allowed:
             return {
                 "updated": False,
@@ -221,11 +243,13 @@ class QuotaCollector:
         import httpx
 
         base_url = (ps.base_url or "https://openrouter.ai/api/v1").rstrip("/")
+        if base_url != "https://openrouter.ai/api/v1":
+            return {"updated": False, "reason": "Only the official OpenRouter key endpoint is supported."}
         close_client = False
         if client_factory is not None:
             client = client_factory()
         else:
-            client = httpx.AsyncClient(timeout=10.0)
+            client = httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False)
             close_client = True
         try:
             resp = await client.get(
@@ -244,6 +268,7 @@ class QuotaCollector:
                 "limit_remaining": data.get("limit_remaining"),
                 "is_free_tier": data.get("is_free_tier"),
                 "rate_limit": rate_limit,
+                "daily": openrouter_daily_counter(data),
                 "fetched_at": utc_now_iso(),
             }
             return {"updated": True, "fetched_at": self._openrouter_key_info["fetched_at"]}
@@ -272,7 +297,7 @@ class QuotaCollector:
             fcc_id = public_to_fcc_provider(public_key)
             configured = provider_configured(settings, fcc_id, values)
             provider_flags = store.provider_state(public_key)
-            if public_key in LOCAL_PROVIDERS and not provider_flags.get("local_enabled"):
+            if provider_flags.get("disconnected") or (public_key in LOCAL_PROVIDERS and not provider_flags.get("local_enabled")):
                 configured = False
 
             label = provider_flags.get("account_label") if provider_flags.get("guarded_account_family") in GUARDS else PROVIDER_LABELS.get(public_key, public_key)
@@ -312,22 +337,24 @@ class QuotaCollector:
             if public_key == "open_router" and self._openrouter_key_info is not None:
                 info = self._openrouter_key_info
                 rpm = (info.get("rate_limit") or {}) if isinstance(info.get("rate_limit"), dict) else {}
+                daily = info.get("daily")
                 items.append({
                     **base_item,
-                    "kind": "openrouter",
-                    "availability": "reported",
-                    "unit": "credits",
-                    "used": info.get("usage"),
-                    "limit": info.get("limit"),
+                    "kind": "openrouter" if daily else "unavailable",
+                    "availability": "reported" if daily else "unknown",
+                    "unit": "requests/day" if daily else None,
+                    **(daily or {}),
                     "source": "openrouter-get-/api/v1/key",
                     "fetchedAt": info.get("fetched_at") or now,
+                    "stale": (datetime.now(UTC) - datetime.fromisoformat(info["fetched_at"])).total_seconds() > 600,
                     "counters": {
-                        "limit_remaining": info.get("limit_remaining"),
+                        "credit_limit": info.get("limit"),
+                        "credit_remaining": info.get("limit_remaining"),
                         "is_free_tier": info.get("is_free_tier"),
                         "rate_limit_requests": rpm.get("requests"),
                         "rate_limit_interval": rpm.get("interval"),
                     },
-                    "detail": "Reported by OpenRouter /api/v1/key. Token/RPD breakdowns are shown only if separately reported.",
+                    "detail": "Provider-reported free model daily requests; credit balance is separate." if daily else "OpenRouter did not report a valid free-model daily request counter. No quota is estimated.",
                 })
                 continue
 
@@ -340,15 +367,13 @@ class QuotaCollector:
                         counters[f"{scope}_remaining"] = block.get("remaining")
                         if block.get("resetAfter") is not None:
                             counters[f"{scope}_reset_after"] = block["resetAfter"]
-                first_block = next(
-                    (observed.get(s) for s in ("rpm", "rpd", "tpm") if observed.get(s) is not None),
-                    None,
-                )
+                first_scope = next((s for s in ("rpm", "rpd", "tpm") if observed.get(s) is not None), None)
+                first_block = observed.get(first_scope) if first_scope else None
                 items.append({
                     **base_item,
                     "kind": "rate_headers",
                     "availability": "reported",
-                    "unit": "requests" if first_block and (first_block.get("limit") is not None) else "tokens",
+                    "unit": {"rpm":"requests/minute", "rpd":"requests/day", "tpm":"tokens/minute"}.get(first_scope),
                     "limit": first_block.get("limit") if first_block else None,
                     "used": (
                         (first_block["limit"] - first_block["remaining"])
@@ -398,6 +423,6 @@ class QuotaCollector:
                     "kind": "unavailable",
                     "availability": "unknown",
                     "source": "no-meter",
-                    "detail": "No provider rate-limit headers observed yet. Use 'Refresh OpenRouter key meter' for official /api/v1/key credit/quota values, or make a request to observe headers.",
+                    "detail": "No provider-reported meter yet. Refresh direct meters for OpenRouter, or use the provider dashboard. Other headers appear only after real requests.",
                 })
         return items

@@ -251,6 +251,16 @@ async def disconnect_provider(
     return await _call(adapter.disconnect_provider(body))
 
 
+@router.post('/providers/reconnect')
+async def reconnect_provider(body: dict[str, Any], admin=Depends(get_admin_user), adapter: FccPrivateAdapter = Depends(get_cove_adapter)):
+    return await _call(adapter.reconnect_provider(body))
+
+
+@router.post('/providers/delete')
+async def delete_provider(body: dict[str, Any], admin=Depends(get_admin_user), adapter: FccPrivateAdapter = Depends(get_cove_adapter)):
+    return await _call(adapter.delete_provider(body))
+
+
 def _route_tables(routing: dict[str, Any]) -> dict[str, Any]:
     chat_routes: dict[str, str] = {}
     code_routes: dict[str, str] = {}
@@ -266,7 +276,7 @@ def _route_tables(routing: dict[str, Any]) -> dict[str, Any]:
     for c in routing.get('combos') or []:
         prof = c.get('profile') or f"combo:{c['id']}"
         label = f"Combo · {c.get('name') or c['id']} ({c.get('strategy') or 'priority'})"
-        if c.get('enabled', True):
+        if c.get('enabled', True) and c.get('ready', True):
             chat_routes[prof] = label
             if c.get('targets'):
                 code_routes[prof] = label

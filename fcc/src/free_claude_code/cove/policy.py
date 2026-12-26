@@ -17,12 +17,17 @@ from free_claude_code.config.settings import Settings
 from free_claude_code.core.model_capabilities import ModelInputModality
 from .guarded_accounts import CUSTOM_ID, admitted_account
 from .openrouter_catalog import OFFICIAL_BASE_URL, verified_openrouter_models
+from .free_provider_directory import ADDITIONAL_FIXED_MODELS, KILO_BASE, ROUTEWAY_BASE, verified_kilo_models, verified_routeway_models
 
 # Cove public provider key -> FCC provider id.
 PUBLIC_TO_FCC_PROVIDER: dict[str, str] = {
     "open_router": "open_router",
     "google": "gemini",
     "cloudflare": "cloudflare",
+    "groq": "groq",
+    "sambanova": "sambanova",
+    "kilo": "kilo",
+    "routeway": "routeway",
     "ollama": "ollama",
     "lmstudio": "lmstudio",
     "llamacpp": "llamacpp",
@@ -34,11 +39,15 @@ PROVIDER_LABELS: dict[str, str] = {
     "open_router": "OpenRouter (free models)",
     "google": "Google AI Studio (free tier)",
     "cloudflare": "Cloudflare Workers AI",
+    "groq": "GroqCloud (free plan)",
+    "sambanova": "SambaNova (developer evaluation)",
+    "kilo": "Kilo Gateway (free models)",
+    "routeway": "Routeway (free models)",
     "ollama": "Ollama (local loopback)",
     "lmstudio": "LM Studio (local loopback)",
     "llamacpp": "llama.cpp (local loopback)",
 }
-REMOTE_PROVIDERS = frozenset({"open_router", "google", "cloudflare"})
+REMOTE_PROVIDERS = frozenset({"open_router", "google", "cloudflare", "groq", "sambanova", "kilo", "routeway"})
 LOCAL_PROVIDERS = frozenset({"ollama", "lmstudio", "llamacpp"})
 SUPPORTED_ENGINES = frozenset({"chat", "claude", "codex", "opencode", "antigravity"})
 
@@ -307,7 +316,8 @@ def live_chat_passed(ref: str, store) -> bool:
 
 
 def normally_admitted(ref: str, store) -> bool:
-    return ref in EXISTING_4274_ROUTES or (
+    provider = fcc_to_public_provider(ref.partition("/")[0])
+    return (ref in EXISTING_4274_ROUTES and not store.provider_state(provider).get("requires_reapproval")) or (
         live_chat_passed(ref, store) and ref in store.profiles()
     )
 
@@ -317,12 +327,34 @@ def openrouter_catalog_for(settings: Settings, store) -> dict[str, bool]:
     ps = settings.providers.get("open_router")
     if ps is None or not provider_configured(settings, "open_router"):
         return {}
-    if not store.provider_state("open_router").get("free_confirmed"):
+    if store.provider_state("open_router").get("disconnected") or not store.provider_state("open_router").get("free_confirmed"):
         return {}
     base = str(ps.base_url or OFFICIAL_BASE_URL).rstrip("/")
     if base != OFFICIAL_BASE_URL:
         return {}
     return verified_openrouter_models()
+
+
+def kilo_catalog_for(settings: Settings, store) -> dict[str, bool]:
+    ps = settings.providers.get("kilo")
+    if ps is None or not provider_configured(settings, "kilo"):
+        return {}
+    flags = store.provider_state("kilo")
+    if flags.get("disconnected") or not flags.get("free_confirmed") or not flags.get("no_paid_fallback_confirmed"):
+        return {}
+    if str(ps.base_url or KILO_BASE).rstrip("/") != KILO_BASE or ps.proxy:
+        return {}
+    return verified_kilo_models()
+
+
+def routeway_catalog_for(settings: Settings, store) -> dict[str, bool]:
+    ps = settings.providers.get("routeway")
+    flags = store.provider_state("routeway")
+    if ps is None or not provider_configured(settings, "routeway") or flags.get("disconnected") or not flags.get("free_confirmed") or not flags.get("no_paid_fallback_confirmed"):
+        return {}
+    if str(ps.base_url or ROUTEWAY_BASE).rstrip("/") != ROUTEWAY_BASE or ps.proxy:
+        return {}
+    return verified_routeway_models()
 
 
 def evaluate_route(
@@ -366,7 +398,7 @@ def evaluate_route(
             ready=False,
             state="unsupported_provider" if not supported else "ineligible",
             reason=(
-                "Provider is not in Cove's supported set (Google AI Studio, OpenRouter, Cloudflare, or loopback local OpenAI-compatible)."
+                "Provider is not in Cove's reviewed free-only supported set."
             ),
         )
 
@@ -377,7 +409,35 @@ def evaluate_route(
     free = False
     free_basis = "none"
     reason = ""
-    if provider_id == "open_router":
+    if provider_state.get("disconnected"):
+        reason = "Provider is disconnected. Reconnect to use it."
+    elif provider_id == "kilo":
+        verified = kilo_catalog_for(settings, store)
+        if model_id in verified:
+            free, free_basis = True, "kilo-live-zero-price-exact-model"
+            capabilities["code"] = capabilities["code"] and verified[model_id]
+            cap_source = "kilo-live-model-metadata"
+        else:
+            reason = "Kilo requires a confirmed free account and a current exact zero-price text model."
+    elif provider_id == "routeway":
+        verified = routeway_catalog_for(settings, store)
+        if model_id in verified:
+            free, free_basis = True, "routeway-live-zero-price-free-variant"
+            capabilities["code"] = capabilities["code"] and verified[model_id]
+            cap_source = "routeway-live-model-metadata"
+        else:
+            reason = "Routeway requires an official confirmed-free connection and an exact zero-price text model."
+    elif provider_id in ADDITIONAL_FIXED_MODELS:
+        ps = settings.providers.get(provider_id)
+        desc = PROVIDER_CATALOG[provider_id]
+        if (ps is not None and provider_state.get("free_confirmed")
+            and provider_state.get("no_paid_fallback_confirmed")
+            and str(ps.base_url or desc.default_base_url).rstrip("/") == str(desc.default_base_url).rstrip("/")
+            and not ps.proxy and model_id in ADDITIONAL_FIXED_MODELS[provider_id]):
+            free, free_basis = True, provider_id + "-documented-free-plan-user-confirmed"
+        else:
+            reason = "Requires official endpoint, confirmed billing-disabled free account and a documented free chat model."
+    elif provider_id == "open_router":
         verified = openrouter_catalog_for(settings, store) if model_id.endswith(":free") else {}
         if model_id in verified:
             free, free_basis = True, "openrouter-live-zero-price-free-variant"
@@ -422,7 +482,7 @@ def evaluate_route(
             free = True
             free_basis = "existing-guarded-free-provider-relay" if is_custom_local else "local-loopback-openai-compatible"
 
-    if provider_id not in {"llamacpp", "open_router"} and ref not in FREE_TIER_CANDIDATES_4274:
+    if provider_id not in {"llamacpp", "open_router", "kilo", "routeway", *ADDITIONAL_FIXED_MODELS} and ref not in FREE_TIER_CANDIDATES_4274:
         free, free_basis = False, "none"
         reason = "Outside the verified 4274 free-tier candidate list."
 
@@ -432,7 +492,12 @@ def evaluate_route(
         reason = "Free route ready." if capabilities["chat"] else "Model does not accept chat."
 
     ready = free and configured and bool(capabilities["chat"])
-    if not free:
+    if provider_state.get("disconnected"):
+        state = "disconnected"
+        configured = False
+        ready = False
+        reason = "Provider is disconnected. Reconnect to use it."
+    elif not free:
         state = "ineligible"
     elif not configured:
         state = "unconfigured"

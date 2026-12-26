@@ -581,6 +581,10 @@ OPENAI_CHAT_PROFILES: dict[str, OpenAIChatProfile] = {
         ),
         reasoning_delta_field="reasoning",
     ),
+    "routeway": OpenAIChatProfile(
+        OpenAIChatRequestPolicy("ROUTEWAY", ReasoningReplayMode.REASONING_CONTENT),
+        NO_REASONING,
+    ),
     "sambanova": OpenAIChatProfile(
         OpenAIChatRequestPolicy(
             "SAMBANOVA",

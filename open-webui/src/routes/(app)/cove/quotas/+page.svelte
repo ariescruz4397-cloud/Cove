@@ -30,7 +30,7 @@
 		unsupported: 'Unsupported meter',
 		unavailable: 'No meter available',
 		rate_headers: 'Rate headers',
-		openrouter: 'OpenRouter key info',
+		openrouter: 'Free requests / day',
 		provider_meter: 'Provider reported', dashboard_snapshot: 'Dashboard snapshot'
 	};
 
@@ -44,7 +44,7 @@
 			disconnected: 'Offline',
 			unsupported: 'Unsupported',
 			rate_headers: 'Observed',
-			openrouter: 'Unmetered'
+			openrouter: 'Unknown'
 		};
 		return map[q.kind] || 'Unknown';
 	}
@@ -76,7 +76,7 @@
 		place();
 		void (async () => {
 			status = await coveApi('/status').catch(() => null);
-			await loadQuotas(false);
+			await loadQuotas(true);
 		})();
 		return () => observer.disconnect();
 	});

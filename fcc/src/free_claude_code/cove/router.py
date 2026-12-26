@@ -60,6 +60,9 @@ class CoveModelRouter(ModelRouter):
             if not ref or ref == "None":
                 continue
             el = self._service.eligibility_for(ref, self._settings)
+            if el.supported_provider and el.state == "disconnected":
+                skipped.append(ref)
+                continue
             if not el.supported_provider or not el.free:
                 # Fail closed: a combo must never silently drop a non-free entry or route to it.
                 raise InvalidRequestError(

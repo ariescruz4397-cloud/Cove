@@ -594,6 +594,15 @@ PROVIDER_CATALOG: dict[str, ProviderDescriptor] = {
         default_base_url=CEREBRAS_DEFAULT_BASE,
         proxy_env="CEREBRAS_PROXY",
     ),
+    "routeway": ProviderDescriptor(
+        provider_id="routeway",
+        display_name="Routeway",
+        website_url="https://routeway.ai/",
+        logo_filename="openrouter.svg",
+        credential_env="ROUTEWAY_API_KEY",
+        credential_url="https://routeway.ai/",
+        default_base_url="https://api.routeway.ai/v1",
+    ),
     "sambanova": ProviderDescriptor(
         provider_id="sambanova",
         display_name="SambaNova",

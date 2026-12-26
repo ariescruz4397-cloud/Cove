@@ -159,6 +159,12 @@ class FccPrivateAdapter:
     async def disconnect_provider(self, body: dict[str, Any]) -> dict[str, Any]:
         return await self.request_json('POST', '/cove/admin/providers/disconnect', admin=True, body=body, timeout=60)
 
+    async def reconnect_provider(self, body: dict[str, Any]) -> dict[str, Any]:
+        return await self.request_json('POST', '/cove/admin/providers/reconnect', admin=True, body=body, timeout=60)
+
+    async def delete_provider(self, body: dict[str, Any]) -> dict[str, Any]:
+        return await self.request_json('POST', '/cove/admin/providers/delete', admin=True, body=body, timeout=60)
+
     async def routing(self) -> dict[str, Any]:
         return await self.request_json('GET', '/cove/admin/routing', admin=True)
 

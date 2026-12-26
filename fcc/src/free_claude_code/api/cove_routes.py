@@ -78,7 +78,8 @@ async def list_providers(
     cove: CoveService = Depends(get_cove_service),
 ) -> JsonObject:
     connections = cove.provider_connections(services)
-    return {"providers": connections, "connections": connections}
+    from free_claude_code.cove.free_provider_directory import PROVIDER_RESEARCH
+    return {"providers": connections, "connections": connections, "researchProviders": [{"name": n, "url": u, "reason": r} for n,u,r in PROVIDER_RESEARCH]}
 
 
 @admin_router.post("/cove/admin/providers/connect")
@@ -97,6 +98,16 @@ async def disconnect_provider(
     cove: CoveService = Depends(get_cove_service),
 ) -> JsonObject:
     return await cove.disconnect_provider(services, body)
+
+
+@admin_router.post("/cove/admin/providers/reconnect")
+async def reconnect_provider(body: dict[str, Any], services: ApiServices = Depends(get_services), cove: CoveService = Depends(get_cove_service)) -> JsonObject:
+    return await cove.reconnect_provider(services, body)
+
+
+@admin_router.post("/cove/admin/providers/delete")
+async def delete_provider(body: dict[str, Any], services: ApiServices = Depends(get_services), cove: CoveService = Depends(get_cove_service)) -> JsonObject:
+    return await cove.delete_provider(services, body)
 
 
 @admin_router.get("/cove/admin/routing")
@@ -274,7 +285,7 @@ def _quota_view(cove: CoveService, settings) -> list[dict[str, Any]]:
     from free_claude_code.cove.quotas import numeric_quota
     from datetime import datetime, UTC
     for row in list(rows):
-        if row.get("kind") == "provider_meter":
+        if row.get("kind") in {"provider_meter", "disconnected", "openrouter"}:
             continue
         flags=cove.store.provider_state(str(row.get("provider")))
         items=flags.get("dashboard_quota_readings",{})
@@ -384,7 +395,8 @@ async def quotas_refresh(
     cove: CoveService = Depends(get_cove_service),
 ) -> JsonObject:
     settings = cove.settings_of(services)
-    refresh = await cove.quotas.refresh_openrouter_key(settings, live_allowed=cove.live_allowed)
+    connected = cove.store.provider_state("open_router")
+    refresh = await cove.quotas.refresh_openrouter_key(settings, live_allowed=cove.live_allowed and not connected.get("disconnected") and bool(connected.get("free_confirmed")))
     return {"quotas": _quota_view(cove, settings), "refresh": refresh, "source": cove.provider_mode}
 
 

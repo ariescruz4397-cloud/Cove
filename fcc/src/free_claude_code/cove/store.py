@@ -95,6 +95,41 @@ class CoveStore:
             self._save_locked()
             return deepcopy(current)
 
+    def delete_provider_data(self, public_key: str, fcc_id: str) -> dict[str, int]:
+        prefix = fcc_id + "/"
+        def belongs(ref: object) -> bool:
+            return isinstance(ref, str) and ref.startswith(prefix)
+        with self._lock:
+            removed = 0
+            for bucket in ("profiles", "test_results", "free_verified"):
+                for ref in list(self._state[bucket]):
+                    if belongs(ref):
+                        del self._state[bucket][ref]
+                        if bucket == "profiles":
+                            removed += 1
+            changed_combos = 0
+            for cid, combo in self._state["combos"].items():
+                old = combo.get("targets", [])
+                kept = [t for t in old if not belongs(t.get("model") if isinstance(t, dict) else t)]
+                if len(kept) == len(old):
+                    continue
+                changed_combos += 1
+                combo["targets"] = kept
+                combo["updated_at"] = utc_now_iso()
+                self._state["rr_cursor"].pop(cid, None)
+                if not kept:
+                    combo["enabled"] = False
+                    for mode, selected in self._state["selected"].items():
+                        if selected == "combo:" + cid:
+                            self._state["selected"][mode] = None
+            for mode, selected in self._state["selected"].items():
+                if isinstance(selected, str) and (belongs(selected.removeprefix("model:")) or belongs(selected.removeprefix("cove:model:"))):
+                    self._state["selected"][mode] = None
+            # Preserve only a non-secret tombstone to block legacy admission on reconnect.
+            self._state["providers"][public_key] = {"disconnected": True, "deleted": True, "requires_reapproval": True}
+            self._save_locked()
+            return {"removedProfiles": removed, "changedCombos": changed_combos}
+
     # ----- Free verification -----
     def free_verified_entry(self, ref: str) -> dict[str, Any] | None:
         with self._lock:

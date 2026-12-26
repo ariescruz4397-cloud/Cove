@@ -17,6 +17,10 @@
 		{ value: 'open_router', label: 'OpenRouter (free models)' },
 		{ value: 'google', label: 'Google AI Studio (Gemini free tier)' },
 		{ value: 'cloudflare', label: 'Cloudflare Workers AI (free neurons)' },
+		{ value: 'groq', label: 'GroqCloud (free plan)' },
+		{ value: 'sambanova', label: 'SambaNova (developer evaluation)' },
+		{ value: 'kilo', label: 'Kilo Gateway (free models)' },
+		{ value: 'routeway', label: 'Routeway (free models)' },
 		{ value: 'ollama', label: 'Ollama (private loopback)' },
 		{ value: 'lmstudio', label: 'LM Studio (private loopback)' },
 		{ value: 'llamacpp', label: 'llama.cpp (private loopback)' }
@@ -25,6 +29,10 @@
 	let status: any = null;
 	let routing: any = null;
 	let connections: any[] = [];
+	let researchProviders: any[] = [];
+	let providerMutationBusy = false;
+	let pendingDelete: any = null;
+	let noPaidFallbackConfirmed = false;
 	let quotaRows: any[] = [];
 	let loading = true;
 	let error = '';
@@ -74,7 +82,9 @@
 	$: visibleConnections = connections.filter(p => p.configured || !String(p.provider).startsWith('custom_'));
 	$: catalogOptions = connections.filter(p => p.configured);
 	$: managedConnections = connections.some(p => p.configured && String(p.provider).startsWith('custom_'));
-	$: remoteProvider = connectProvider === 'open_router' || connectProvider === 'google' || connectProvider === 'cloudflare';
+	$: remoteProvider = !isLocalProvider(connectProvider);
+	$: extraProvider = ['groq','sambanova','kilo','routeway'].includes(connectProvider);
+	$: providerNotice = connections.find(p => p.provider === connectProvider);
 	$: readyModels = (routing?.models || []).filter((m: any) => m.ready);
 	$: selectedProfile = selectMode === 'chat' ? status?.selectedByMode?.chat : status?.selectedByMode?.code;
 
@@ -100,6 +110,7 @@
 		routing = rt;
 		quotaRows = quota?.quotas || (Array.isArray(quota) ? quota : []);
 		connections = pr?.providers || pr?.connections || rt?.connections || [];
+		researchProviders = pr?.researchProviders || [];
 		const connected = connections.filter(p => p.configured);
 		if (connected.length && !connected.some(p => p.provider === catalogConnection)) catalogConnection = connected[0].provider;
 	}
@@ -132,6 +143,7 @@
 		connectBusy = true;
 		try {
 			const body: any = managedConnections ? { provider: connectProvider, key, freeConfirmed, guardedAccount: true, accountLabel: connectNickname.trim(), verifyConnection, ...(connectProvider === 'cloudflare' ? {existingCloudflareAccount} : {}) } : { provider: connectProvider, key, freeConfirmed };
+			if (extraProvider) body.noPaidFallbackConfirmed = noPaidFallbackConfirmed;
 			if (!managedConnections && connectProvider === 'cloudflare') body.account = connectAccount.trim();
 			if (!managedConnections && !remoteProvider) body.base_url = (connectBaseUrl || localDefaultUrl(connectProvider)).trim();
 			const out = await coveApi('/providers/connect', { method: 'POST', body });
@@ -154,7 +166,7 @@
 			await loadRoutingData();
 			if (out.connection) catalogConnection = out.connection;
 			if (out.connection) loadCatalog(true).catch(() => {});
-			connectNickname = ''; freeConfirmed = false; verifyConnection = false; existingCloudflareAccount = false;
+			connectNickname = ''; freeConfirmed = false; noPaidFallbackConfirmed = false; verifyConnection = false; existingCloudflareAccount = false;
 			if (connectProvider === catalogConnection) loadCatalog(true).catch(() => {});
 		} catch (err) {
 			connectError = extractCoveErrorMessage(err);
@@ -163,13 +175,34 @@
 		}
 	}
 
+	async function reconnect(p: any) {
+		if (!isAdmin || providerMutationBusy) return;
+		providerMutationBusy = true; error = '';
+		try {
+			await coveApi('/providers/reconnect', {method:'POST', body:{provider:p.provider}});
+			await loadRoutingData(); await loadCatalog(true);
+			showCoveToast('Provider reconnected.');
+		} catch (err) { error = extractCoveErrorMessage(err); }
+		finally { providerMutationBusy = false; }
+	}
+	async function deleteProvider(p: any) {
+		if (!isAdmin || providerMutationBusy || pendingDelete?.provider !== p.provider) return;
+		providerMutationBusy = true; error = '';
+		try {
+			const out = await coveApi('/providers/delete', {method:'POST', body:{provider:p.provider, confirmDelete:true}});
+			pendingDelete = null; comboTargets = comboTargets.filter(t => !t.startsWith(p.fccProvider + '/'));
+			await loadRoutingData(); await loadCatalog(true);
+			showCoveToast(out.restartRequired ? 'Deleted saved connection; router restart required to clear active credentials.' : 'Deleted provider connection and model approvals.');
+		} catch (err) { error = extractCoveErrorMessage(err); }
+		finally { providerMutationBusy = false; }
+	}
 	async function disconnect(p: any) {
 		if (!isAdmin) return;
 		error = '';
 		try {
 			await coveApi('/providers/disconnect', { method: 'POST', body: { provider: p.provider } });
 			showCoveToast(`Disconnected ${displayProviderName(p.provider,p.name)}.`);
-			await loadRoutingData();
+			await loadRoutingData(); await loadCatalog(true);
 		} catch (err) {
 			error = extractCoveErrorMessage(err);
 		}
@@ -358,11 +391,30 @@
 						{#if p.onboardedAccount && isAdmin && p.ready}<button class="btn danger" type="button" on:click={() => disconnect(p)}>Disable account</button>{:else if p.configured && String(p.provider).startsWith('custom_')}<span class="badge info">Managed connection</span>{:else if isAdmin && p.configured}
 							<button class="btn danger" type="button" on:click={() => disconnect(p)}>Disconnect</button>
 						{/if}
+						{#if isAdmin && p.canReconnect}<button class="btn" type="button" disabled={providerMutationBusy} on:click={() => reconnect(p)}>Reconnect</button>{/if}
+						{#if isAdmin && p.canDelete && pendingDelete?.provider !== p.provider}<button class="btn danger" type="button" disabled={providerMutationBusy} on:click={() => (pendingDelete = p)}>Delete</button>{/if}
 						<span class="badge">keys never shown</span>
 					</div>
+					{#if pendingDelete?.provider === p.provider}
+						<div class="callout crit" role="alert">
+							Permanently remove this saved Cove connection, its credentials, model approvals and combo references? Chats and other providers remain. Reconnecting later requires a new test.
+							<div class="row"><button class="btn danger" type="button" disabled={providerMutationBusy} on:click={() => deleteProvider(p)}>Confirm permanent delete</button><button class="btn quiet" type="button" disabled={providerMutationBusy} on:click={() => (pendingDelete = null)}>Cancel</button></div>
+						</div>
+					{/if}
 				</section>
 			{/each}
 		</div>
+		{#if researchProviders.length}
+			<section class="card">
+				<h2>More free provider candidates</h2>
+				<p class="muted">Documented free offerings awaiting a verified free-only integration. These cannot receive keys or route requests yet.</p>
+				<div class="grid cols-3">
+					{#each researchProviders as p (p.name)}
+						<div class="stack card"><strong>{p.name}</strong><span class="badge warn">Integration pending</span><small class="muted">{p.reason}</small><a class="btn quiet" href={p.url} target="_blank" rel="noopener noreferrer">Official docs</a></div>
+					{/each}
+				</div>
+			</section>
+		{/if}
 
 		<section class="card">
 			<div class="card-head">
@@ -445,7 +497,7 @@
 							bind:value={connectProvider}
 							aria-label="Free provider"
 							on:change={() => {
-								connectError = '';
+								connectError = ''; noPaidFallbackConfirmed = false; freeConfirmed = false;
 								connectBaseUrl = localDefaultUrl(connectProvider);
 							}}
 						>
@@ -495,6 +547,10 @@
 					</label>
 				{/if}
 
+				{#if extraProvider && !managedConnections}
+					<p class="muted">{providerNotice?.connectionNotice || 'Confirm a billing-disabled free account.'} {#if providerNotice?.providerDocs}<a href={providerNotice.providerDocs} target="_blank" rel="noopener noreferrer">Official provider limits</a>{/if}</p>
+					<label class="row"><input type="checkbox" bind:checked={noPaidFallbackConfirmed}/><span>No paid balance, payment method, BYOK or auto top-up; I understand the free service limitations.</span></label>
+				{/if}
 				{#if managedConnections}<label class="row"><input type="checkbox" bind:checked={verifyConnection}/><span>Run one small free-only connection test before saving this account.</span></label>{/if}
 				{#if connectError}
 					<div class="callout crit" role="alert">{connectError}</div>
@@ -505,7 +561,7 @@
 				{#if companionProvider}<a class="btn quiet" href="/cove/quotas">Configure dashboard readings in Quotas</a>{/if}
 
 				<div class="row">
-					<button class="btn" type="button" disabled={!isAdmin || connectBusy || (managedConnections && (!connectNickname.trim() || !verifyConnection || !freeConfirmed))} on:click={submitConnect}>
+					<button class="btn" type="button" disabled={!isAdmin || connectBusy || (extraProvider && !noPaidFallbackConfirmed) || (managedConnections && (!connectNickname.trim() || !verifyConnection || !freeConfirmed))} on:click={submitConnect}>
 						<svg aria-hidden="true"><use href="#i-check"></use></svg>
 						{connectBusy ? 'Testing and saving…' : managedConnections ? 'Test & add account' : 'Save provider connection'}
 					</button>
