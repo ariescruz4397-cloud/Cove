@@ -707,8 +707,6 @@ class _ChatAttempt(TransportAttempt):
             self._validating = True
             await request.validate_prepared_body(self.sent_body)
             self._validating = False
-        if request.behavior.profile.provider_name == "CLOD":
-            self.sent_body = restrict_clod_chat(self.sent_body)
         if request.native_chat:
             self.sent_body = _sdk_create_body(self.sent_body)
         create_body: dict[str, JsonTree[Omit | None]] = dict(self.sent_body)
@@ -717,6 +715,14 @@ class _ChatAttempt(TransportAttempt):
                 **request.extra_headers,
                 **request.request_client.openai_headers(),
             }
+        # Block unverified new adapters at the last shared boundary, after
+        # conversion and header merging, on every attempt and ingress.
+        provider = request.behavior.profile.provider_name
+        if provider == "CLOD":
+            restrict_clod_chat(create_body)
+            raise InvalidRequestError("CLoD sandbox budget cannot be verified. No request sent.")
+        if provider == "MODELSCOPE":
+            raise InvalidRequestError("ModelScope free account cannot be verified. No request sent.")
         stream = await self._open_stream(scope, create_body)
         async for chunk in stream:
             if not scope.attempt.accepted:

@@ -169,7 +169,7 @@ CLOD_BASE = "https://api.clod.io/v1"
 CLOD_CATALOG = "https://app.clod.io/models.json"
 
 def parse_clod_models(payload):
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1 or payload.get("api_base_url") != CLOD_BASE or payload.get("currency") != "USD" or not isinstance(payload.get("models"), list):
+    if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int or payload.get("schema_version") != 1 or payload.get("api_base_url") != CLOD_BASE or payload.get("currency") != "USD" or not isinstance(payload.get("models"), list):
         raise ValueError("CLoD catalog is not the documented model list")
     out, seen = {}, set()
     for row in payload["models"]:
@@ -199,13 +199,15 @@ def parse_clod_models(payload):
             if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
                 valid = {}; break
             key = entry["key"]; amount = entry.get("price")
-            if key not in {"input_per_1m_tokens", "cached_input_per_1m_tokens", "output_per_1m_tokens"} or key in valid or type(amount) not in (float, int) or not 0 <= amount < 1e6 or entry.get("unit") != "tokens" or entry.get("per_quantity") != 1000000:
+            if key not in {"input_per_1m_tokens", "cached_input_per_1m_tokens", "output_per_1m_tokens"} or key in valid or type(amount) not in (float, int) or not 0 <= amount < 1e6 or entry.get("unit") != "tokens" or type(entry.get("per_quantity")) is not int or entry.get("per_quantity") != 1000000:
                 valid = {}; break
             valid[key] = amount
         if not {"input_per_1m_tokens", "output_per_1m_tokens"} <= valid.keys():
             continue
         caps = row.get("capabilities")
-        out[mid] = isinstance(caps, dict) and caps.get("tools") is True
+        if not isinstance(caps, dict) or type(caps.get("tools")) is not bool:
+            continue
+        out[mid] = caps["tools"]
     return out
 
 _clod_lock = threading.Lock()

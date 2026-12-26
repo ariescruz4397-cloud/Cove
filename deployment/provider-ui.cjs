@@ -5,11 +5,14 @@ async function main(){
  fs.mkdirSync('qa-private',{recursive:true})
  const browser=await chromium.launch({channel:'msedge',chromiumSandbox:true})
  try{
- for(const width of [375,1300])for(const tone of ['light','dark']){
- const guarded=tone==='dark',pid=guarded?'custom_'+'a'.repeat(32):'groq'
+ for(const width of [375,1300])for(const tone of ['light','dark'])for(const guarded of [false,true]){
+ const pid=guarded?'custom_'+'a'.repeat(32):'groq'
  let posts=[],errors=[],connected=true,deleted=false,samples=0
  const account={enabled:false,connected:false,state:'disabled',models:[]}
  const actions=[], loaded=new Set()
+ const gateSource=fs.readFileSync(path.join(__dirname,'../fcc/src/free_claude_code/cove/free_credential.py'),'utf8')
+ const reasons=JSON.parse('{'+gateSource.split('UNVERIFIED_PLANS = {')[1].split('}')[0].trim().replace(/,$/,'')+'}')
+ assert.equal(Object.keys(reasons).length,4)
  // Read only the public literal directory, without importing provider clients.
  const directory=fs.readFileSync(path.join(__dirname,'../fcc/src/free_claude_code/cove/free_provider_directory.py'),'utf8')
  const pending=directory.split('PROVIDER_RESEARCH = (')[1].split(/\r?\n\)/)[0].trim().split(/\r?\n/).map(line=>{
@@ -72,6 +75,10 @@ async function main(){
   if(pendingRestart){
     Object.assign(extra.find(x=>x.provider==='ollama'),{configured:true,localEnabled:true,state:'unverified'})
   }
+  for(const [provider,verificationReason] of Object.entries(reasons)){
+    extra.push({provider,verificationReason,providerDocs:'https://example.invalid/'+provider,
+      configured:false,freeCredentialKind:'fixture',freeCredentialRequirement:'Owner attestation'})
+  }
   const rows=blank?extra:[provider,...extra]
   const fixtureModels=blank||!connected?[]:[
     {id:'groq/sample',provider:'groq',ready:true,free:true,model:'fixture-free'},
@@ -105,7 +112,7 @@ async function main(){
   assert.equal(await accountCard.count(),0)
   assert.equal(await btn('Test all free models').count(),0)
   assert.equal(await picker.locator('optgroup').count(),3)
-  assert.equal(await picker.locator('option').count(),22) // 14 supported + account sign-in + 7 pending
+  assert.equal(await picker.locator('option').count(),22) // 10 available + 4 blocked on plan verification + account sign-in + 7 research
   const entry=fs.readFileSync(path.join(site,'index.html'),'utf8').match(/\/_app\/immutable\/entry\/app\.[\w-]+\.js/)?.[0]
   assert.ok(entry&&loaded.has(entry),'Browser booted from a different frontend')
   console.log('Loaded entry',entry)
@@ -139,6 +146,25 @@ async function main(){
     await p.locator('#providerAccountInput').fill('a'.repeat(32))
   }
   await keyInput.fill('synthetic-ui-only')
+  if(!guarded){
+    for(const [id,reason] of Object.entries(reasons)){
+      await picker.selectOption(id)
+      await noKey()
+      await p.getByText(reason,{exact:true}).waitFor()
+      assert.equal(await p.getByRole('link',{name:'Official docs'}).getAttribute('href'),'https://example.invalid/'+id)
+      await picker.press('Enter')
+      await picker.press('Escape')
+      if(id==='clod'){
+        await picker.scrollIntoViewIfNeeded()
+        await p.screenshot({path:'qa-private/batch-gate-'+tone+width+'.png'})
+      }
+      await picker.selectOption('cloudflare')
+      assert.equal(await p.locator('#providerAccountInput').inputValue(),'')
+      assert.equal(await keyInput.inputValue(),'')
+      await keyInput.fill('synthetic-ui-only')
+    }
+    assert.deepEqual(posts,[])
+  }
   for(const item of pending){
     await picker.selectOption('research:'+item.name)
     await p.getByText(item.reason,{exact:true}).waitFor()
@@ -255,7 +281,7 @@ async function main(){
   await noKey()
   assert.equal(await btn('Delete').count()+await accountCard.count(),0)
   assert.deepEqual(errors,[])
-  console.log(width,tone,'passed')
+  console.log(width,tone,guarded?'managed':'direct','passed')
   await p.close()
  }catch(e){console.log(p.url(),(await p.locator('body').innerText()).slice(0,420));await p.screenshot({path:'qa-private/ui-error.png'});throw e}
  }

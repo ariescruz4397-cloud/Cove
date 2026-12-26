@@ -90,6 +90,9 @@ def parse_rate_headers(
     rpd_remaining = _to_number(
         pick("x-ratelimit-remaining-requests-day", "x-daily-ratelimit-remaining-requests", "x-ratelimit-remaining-rpd")
     )
+    # No documented generic time window for the reviewed batch.
+    if provider in BATCH_CREDENTIAL_KINDS:
+        rpm_limit = rpm_remaining = tpm_limit = tpm_remaining = None
     # Groq uses its generic requests headers for the daily window, not RPM.
     if provider == "groq":
         rpd_limit, rpd_remaining = rpm_limit, rpm_remaining
@@ -371,6 +374,10 @@ class QuotaCollector:
                 })
                 continue
 
+            if public_key in BATCH_CREDENTIAL_KINDS:
+                # Never carry observations across a credential change or mistake an
+                # account's request ceiling for an available free allowance.
+                observed = None
             if observed is not None:
                 counters: dict[str, Any] = {}
                 for scope in ("rpm", "tpm", "rpd"):
@@ -420,7 +427,7 @@ class QuotaCollector:
                     "kind": "dashboard",
                     "availability": "dashboard-only",
                     "source": "documented-provider-free-policy",
-                    "detail": "Account-specific free quota is not verified by this meter. Check the provider dashboard; observed request headers may appear after actual requests. No limits or remaining balances are estimated.",
+                    "detail": "Account-specific free quota is not verified by this meter. See the dashboard for usage. No free balance or reset is estimated.",
                 })
             elif public_key == "google":
                 items.append({

@@ -21,7 +21,7 @@ from .free_provider_directory import (
     ADDITIONAL_FIXED_MODELS, BATCH_CREDENTIAL_KINDS, KILO_BASE,
     ROUTEWAY_BASE, verified_clod_models, verified_kilo_models, verified_routeway_models,
 )
-from .free_credential import credential_binding_matches
+from .free_credential import UNVERIFIED_PLANS, credential_binding_matches
 
 # Cove public provider key -> FCC provider id.
 PUBLIC_TO_FCC_PROVIDER: dict[str, str] = {
@@ -387,7 +387,7 @@ def batch_credential_current(settings: Settings, provider: str, flags) -> bool:
 
 def clod_catalog_for(settings: Settings, store) -> dict[str, bool]:
     flags = store.provider_state("clod")
-    if flags.get("disconnected") or not batch_credential_current(settings, "clod", flags):
+    if "clod" in UNVERIFIED_PLANS or flags.get("disconnected") or not batch_credential_current(settings, "clod", flags):
         return {}
     return verified_clod_models()
 
@@ -462,6 +462,9 @@ def evaluate_route(
             cap_source = "routeway-live-model-metadata"
         else:
             reason = "Routeway requires an official confirmed-free connection and an exact zero-price text model."
+    elif provider_id in UNVERIFIED_PLANS:
+        free, free_basis, reason = False, "none", UNVERIFIED_PLANS[provider_id]
+        capabilities = {name: False for name in capabilities}
     elif provider_id == "clod":
         verified = clod_catalog_for(settings, store)
         if model_id in verified:

@@ -397,7 +397,10 @@ class Connections(unittest.IsolatedAsyncioTestCase):
             "nvidia_nim": "nvidia/nemotron-3.5-lightning-30b-a3b",
             "cohere": "north-mini-code-1.0",
         }
-        with patch.object(policy, "verified_clod_models", return_value={"clod/qwen3p5-9b": True}):
+        # Simulate a future verified account only for the binding lifecycle.
+        # The unmodified production admission gate is tested separately below.
+        with patch.dict(policy.UNVERIFIED_PLANS, {}, clear=True), \
+                patch.object(policy, "verified_clod_models", return_value={"clod/qwen3p5-9b": True}):
             for provider, model in candidates.items():
                 with self.subTest(provider=provider):
                     kind = BATCH_CREDENTIAL_KINDS[provider][0]
@@ -421,8 +424,15 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(self.c.eligibility_for(ref,settings).free)
                     output=(await self.client.get("providers")).text
                     self.assertNotIn(flags["credential_binding"]["digest"], output)
+                    self.assertNotIn(flags["credential_binding"]["salt"], output)
+                    self.assertNotIn(self.secret,output)
+                    multi=ps.model_copy(update={"api_keys":(*ps.api_keys,SecretStr("different"))})
+                    many=self.settings.model_copy(update={"providers":{**self.settings.providers,provider:multi}})
+                    self.assertFalse(policy.batch_credential_current(many,provider,flags))
                     await self.send("disconnect", provider)
                     self.assertFalse(self.c.eligibility_for(ref,self.settings).free)
+                    with patch.object(self, "settings", settings):
+                        await self.send("reconnect", provider,409)
                     await self.send("reconnect", provider)
                     self.assertTrue(self.c.eligibility_for(ref,self.settings).free)
                     await self.send("delete",provider,confirmDelete=True)
@@ -441,6 +451,38 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                  {"key":"output_per_1m_tokens","price":0.5,"unit":"tokens","per_quantity":1000000}]}}
         payload={"schema_version":1,"api_base_url":CLOD_BASE,"currency":"USD","models":[row]}
         self.assertEqual(parse_clod_models(payload),{"clod/test":True})
+        for field,value in [('schema_version',True),('currency','EUR'),('api_base_url','https://example.invalid')]:
+            with self.assertRaises(ValueError):
+                parse_clod_models({**payload,field:value})
+        for invalid in (True, float('inf'),float('nan'),-1,1e10,'0.5',None):
+            changed=copy.deepcopy(payload)
+            changed['models'][0]['pricing']['prices'][0]['price']=invalid
+            self.assertEqual(parse_clod_models(changed),{})
+        from free_claude_code.cove import free_provider_directory as directory
+        with patch.multiple(directory,_clod_cache={},_clod_next=float('-inf')), \
+                patch.object(directory,'build_opener') as opener, \
+                patch.object(directory,'time') as clock:
+            clock.monotonic.return_value=100
+            reply=opener.return_value.open.return_value.__enter__.return_value
+            reply.geturl.return_value=directory.CLOD_CATALOG
+            reply.status=200
+            reply.read.return_value=json.dumps(payload).encode()
+            first=directory.verified_clod_models()
+            self.assertEqual(first,{'clod/test':True})
+            first.clear()
+            clock.monotonic.return_value=159
+            self.assertEqual(directory.verified_clod_models(),{'clod/test':True})
+            self.assertEqual(opener.return_value.open.call_count,1)
+            clock.monotonic.return_value=161
+            reply.status=503
+            self.assertEqual(directory.verified_clod_models(),{})
+            reply.status=200
+            clock.monotonic.return_value=170
+            self.assertEqual(directory.verified_clod_models(),{})
+            self.assertEqual(opener.return_value.open.call_count,2)
+            clock.monotonic.return_value=185
+            reply.read.return_value=b'x'*(directory.MAX_BYTES+1)
+            self.assertEqual(directory.verified_clod_models(),{})
         for delta in ({"free":False},{"deprecated":True},{"id":"clod/test:auto"},{"types":[{"key":"text-image"}]},{"pricing":{}},{"input_modalities":[]}):
             changed=copy.deepcopy(payload); changed["models"][0].update(delta)
             self.assertEqual(parse_clod_models(changed),{})
@@ -454,3 +496,86 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                       {"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid"}}]}]}):
             with self.assertRaises(InvalidRequestError):
                 restrict_clod_chat({**payload,**delta})
+
+    async def test_batch_pending_denies_owner_assertions_and_saved_routes(self):
+        from free_claude_code.cove.free_provider_directory import BATCH_CREDENTIAL_KINDS, ADDITIONAL_FIXED_MODELS
+        from free_claude_code.cove.router import CoveModelRouter
+        from free_claude_code.application.errors import InvalidRequestError
+        self.assertEqual(set(policy.UNVERIFIED_PLANS),set(BATCH_CREDENTIAL_KINDS))
+        for provider,(kind,_) in BATCH_CREDENTIAL_KINDS.items():
+            with self.subTest(provider=provider):
+                from free_claude_code.providers.runtime.factory import prepare_provider
+                self.assertTrue(callable(prepare_provider(provider,{})))
+                fields=dict(key=self.secret,freeConfirmed=True,noPaidFallbackConfirmed=True,freeCredentialKind=kind)
+                await self.send("connect",provider,403,**fields,verified=True)
+                self.assertFalse(self.c._read_cfg_snapshot().settings.providers[provider].api_keys)
+                # Simulate a retained credential and exact old approval after a policy change.
+                with patch.dict(policy.UNVERIFIED_PLANS,{},clear=True):
+                    await self.send("connect",provider,**fields)
+                self.load()
+                model='clod/test' if provider=='clod' else sorted(ADDITIONAL_FIXED_MODELS[provider])[0]
+                ref=provider+'/'+model
+                self.st.add_profile(ref)
+                self.st.record_test_result(ref,'chat',dict(source='live',passed=True,status='passed',model=ref,
+                    requested_model='cove:model:'+ref,tested_at='2030-01-01T00:00:00+00:00'))
+                with patch.object(policy,'verified_clod_models',side_effect=AssertionError("metadata not needed")):
+                    el=self.c.eligibility_for(ref,self.settings)
+                    self.assertFalse(el.ready or el.free)
+                    self.assertFalse(any(el.capabilities.values()))
+                    probe=policy.TEST_PROBE_REF.set(ref)
+                    try:
+                        self.assertFalse(self.c.eligibility_for(ref,self.settings).ready)
+                    finally:
+                        policy.TEST_PROBE_REF.reset(probe)
+                    q=await self.client.get('quotas')
+                    self.assertNotIn(self.secret,q.text)
+                    item=next(r for r in q.json()['quotas'] if r['provider']==provider)
+                    self.assertEqual(item['availability'],'dashboard-only')
+                    self.assertTrue(item['dashboardUrl'].startswith('https://'))
+                    for attr in ('used','remaining','limit','resetAt'):
+                        self.assertIsNone(item.get(attr))
+                    with self.assertRaises(InvalidRequestError):
+                        CoveModelRouter(self.settings,self.c).resolve('cove:model:'+ref)
+                    r=await self.client.post('routing/combos',json={'name':'unsafe','targets':[ref]})
+                    self.assertEqual(r.status_code,422)
+                    payload=await self.client.get('providers')
+                    self.assertNotIn(self.secret,payload.text)
+                    card=next(x for x in payload.json()['connections'] if x['provider']==provider)
+                    self.assertFalse(card['freeConfirmed'] or card['ready'] or card['canReconnect'])
+                    self.assertTrue(card['verificationReason'])
+                    await self.send('disconnect',provider)
+                    await self.send('reconnect',provider,403)
+                    await self.send('delete',provider,confirmDelete=True)
+                    self.load()
+                    self.assertNotIn(ref,self.st.profiles())
+
+    def test_batch_unscoped_headers_are_not_a_balance(self):
+        for provider in policy.UNVERIFIED_PLANS:
+            q=quotas.parse_rate_headers(provider,{'x-ratelimit-limit-requests':'99',
+                'x-ratelimit-remaining-requests':'9','x-ratelimit-limit-tokens':'42'})
+            self.assertIsNone(q['rpm'])
+            self.assertIsNone(q['tpm'])
+            self.assertIsNone(q['rpd'])
+
+    def test_clod_final_size_and_nested_options(self):
+        from free_claude_code.providers.openai_chat.clod_guard import restrict_clod_chat
+        from free_claude_code.application.errors import InvalidRequestError
+        base=dict(model='clod/test',messages=[dict(role='user',content='')])
+        clean=restrict_clod_chat(base)
+        overhead=len(json.dumps(dict(clean,stream=True)).encode())
+        for length in (7000-overhead,7001-overhead):
+            body=dict(base,messages=[dict(role='user',content='x'*length)])
+            if length+overhead==7000:
+                self.assertEqual(restrict_clod_chat(body)['max_tokens'],2000)
+            else:
+                with self.assertRaises(InvalidRequestError):
+                    restrict_clod_chat(body)
+        for extra in [dict(model='clod/test:auto'),dict(n=True),dict(n=1.0),
+                dict(messages=[dict(role='user',content='🧪'*1800)]),
+                dict(messages=[dict(role='user',content='a',audio={})]),
+                dict(messages=[dict(role='user',content=[dict(type='text',text='ok',image_url='invalid')])]),
+                dict(tool_choice=dict(type='web_search')),dict(stream_options=dict(paid=True)),
+                dict(extra_headers={'x-test':'fixture'}),dict(max_tokens=False),
+                dict(tools=[dict(type='function',function={},web_search=True)])]:
+            with self.assertRaises(InvalidRequestError):
+                restrict_clod_chat({**base,**extra})

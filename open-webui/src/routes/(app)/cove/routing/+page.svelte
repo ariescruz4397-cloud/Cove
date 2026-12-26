@@ -21,10 +21,10 @@
 		{ value: 'sambanova', label: 'SambaNova (developer evaluation)' },
 		{ value: 'kilo', label: 'Kilo Gateway (free models)' },
 		{ value: 'routeway', label: 'Routeway (free models)' },
-		{ value: 'clod', label: 'CLōD ($0 sandbox only)' },
-		{ value: 'modelscope', label: 'ModelScope (first-party free)' },
-		{ value: 'nvidia_nim', label: 'NVIDIA NIM (developer evaluation)' },
-		{ value: 'cohere', label: 'Cohere (free trial evaluation)' },
+		{ value: 'clod', label: 'CLōD (verification pending)' },
+		{ value: 'modelscope', label: 'ModelScope (verification pending)' },
+		{ value: 'nvidia_nim', label: 'NVIDIA NIM (verification pending)' },
+		{ value: 'cohere', label: 'Cohere (verification pending)' },
 		{ value: 'ollama', label: 'Ollama (private loopback)' },
 		{ value: 'lmstudio', label: 'LM Studio (private loopback)' },
 		{ value: 'llamacpp', label: 'llama.cpp (private loopback)' }
@@ -37,7 +37,6 @@
 	let providerMutationBusy = false;
 	let pendingDelete: any = null;
 	let noPaidFallbackConfirmed = false;
-	let freeCredentialConfirmed = false;
 	let quotaRows: any[] = [];
 	let loading = true;
 	let error = '';
@@ -63,7 +62,7 @@
 		clearProviderKey();
 		connectProvider = value;
 		connectError = connectMessage = connectNickname = companionProvider = connectAccount = '';
-		verifyConnection = existingCloudflareAccount = noPaidFallbackConfirmed = freeCredentialConfirmed = freeConfirmed = false;
+		verifyConnection = existingCloudflareAccount = noPaidFallbackConfirmed = freeConfirmed = false;
 		confirmDisconnect = false;
 		connectBaseUrl = localDefaultUrl(value);
 	}
@@ -138,7 +137,7 @@
 	$: managedConnections = connections.some(p => !p.deleted && String(p.provider).startsWith('custom_'));
 	$: remoteProvider = !isLocalProvider(connectProvider);
 	$: batchProvider = ['clod','modelscope','nvidia_nim','cohere'].includes(connectProvider);
-	$: extraProvider = ['groq','sambanova','kilo','routeway'].includes(connectProvider) || batchProvider;
+	$: extraProvider = ['groq','sambanova','kilo','routeway'].includes(connectProvider);
 	$: providerNotice = connections.find(p => p.provider === connectProvider);
 	$: selectedResearch = researchProviders.find(p => connectProvider === 'research:' + p.name);
 	$: subscriptionSelected = connectProvider === 'auth:chatgpt';
@@ -190,7 +189,7 @@
 	}
 
 	async function submitConnect() {
-		if (!isAdmin || connectBusy || providerMutationBusy || (extraProvider && !noPaidFallbackConfirmed) || (batchProvider && (!freeCredentialConfirmed || !providerNotice?.freeCredentialKind)) || !PROVIDER_OPTIONS.some(p => p.value === connectProvider) || (managedConnections && !['open_router', 'google', 'cloudflare'].includes(connectProvider))) return;
+		if (!isAdmin || connectBusy || providerMutationBusy || (extraProvider && !noPaidFallbackConfirmed) || batchProvider || !PROVIDER_OPTIONS.some(p => p.value === connectProvider) || (managedConnections && !['open_router', 'google', 'cloudflare'].includes(connectProvider))) return;
 		companionProvider = '';
 		connectError = '';
 		connectMessage = '';
@@ -208,7 +207,6 @@
 		try {
 			const body: any = managedConnections ? { provider: connectProvider, key, freeConfirmed, guardedAccount: true, accountLabel: connectNickname.trim(), verifyConnection, ...(connectProvider === 'cloudflare' ? {existingCloudflareAccount} : {}) } : { provider: connectProvider, key, freeConfirmed };
 			if (extraProvider) body.noPaidFallbackConfirmed = noPaidFallbackConfirmed;
-			if (batchProvider && freeCredentialConfirmed) body.freeCredentialKind = providerNotice?.freeCredentialKind;
 			if (!managedConnections && connectProvider === 'cloudflare') body.account = connectAccount.trim();
 			if (!managedConnections && !remoteProvider) body.base_url = (connectBaseUrl || localDefaultUrl(connectProvider)).trim();
 			const out = await coveApi('/providers/connect', { method: 'POST', body });
@@ -232,7 +230,7 @@
 			if (connections.some(p => p.provider === out.connection && p.configured && !p.deleted && !p.disconnected))
 				catalogConnection = out.connection;
 			await loadCatalog(true);
-			connectNickname = ''; freeConfirmed = false; noPaidFallbackConfirmed = false; freeCredentialConfirmed = false; verifyConnection = false; existingCloudflareAccount = false;
+			connectNickname = ''; freeConfirmed = false; noPaidFallbackConfirmed = false; verifyConnection = false; existingCloudflareAccount = false;
 		} catch (err) {
 			connectError = extractCoveErrorMessage(err);
 		} finally {
@@ -550,7 +548,7 @@
 
 				{/if}
 				{#if !managedConnections || showAddProvider}
-					{#if !subscriptionSelected && !selectedResearch && isAdmin}
+					{#if !batchProvider && !subscriptionSelected && !selectedResearch && isAdmin}
 						<p class="muted">Cove stores credentials on the server. Only add accounts with billing disabled.</p>
 					{/if}
 				{#if !isAdmin}
@@ -565,7 +563,7 @@
 							aria-label="Free provider"
 							on:change={(event) => selectProvider(event.currentTarget.value)}
 						>
-							<optgroup label="Available providers (API key or local endpoint)">
+							<optgroup label="Providers and local endpoints">
 							{#each (managedConnections ? PROVIDER_OPTIONS.filter(p => ["open_router","google","cloudflare"].includes(p.value)) : PROVIDER_OPTIONS) as opt (opt.value)}
 								<option value={opt.value}>{opt.label}</option>
 							{/each}
@@ -582,7 +580,7 @@
 							{/if}
 						</select>
 					</div>
-					{#if isAdmin && !connectProvider.startsWith('research:') && !subscriptionSelected}
+					{#if isAdmin && !batchProvider && !connectProvider.startsWith('research:') && !subscriptionSelected}
 					<div class="stack">
 						<label class="muted" for="providerKeyInput">{remoteProvider ? 'API key or token' : 'Local API key (optional for loopback)'}</label>
 						<input
@@ -625,6 +623,15 @@
 						<p>This provider cannot receive API keys or route requests until its free-only integration is verified.</p>
 						{#if selectedResearch?.url?.startsWith('https://')}<a class="btn quiet" href={selectedResearch.url} target="_blank" rel="noopener noreferrer">Official docs</a>{/if}
 					</div>
+				{:else if batchProvider}
+					<div class="callout warn" role="status">
+						<strong>Free access verification pending</strong>
+						<p>{providerNotice?.verificationReason || 'Cove cannot verify a no-spend account for this provider.'}</p>
+						<p>Connections and model tests are disabled. No API key is needed.</p>
+						{#if providerNotice?.providerDocs?.startsWith('https://')}
+							<a class="btn quiet" href={providerNotice.providerDocs} target="_blank" rel="noopener noreferrer">Official docs</a>
+						{/if}
+					</div>
 				{:else if isAdmin}
 
 				{#if managedConnections}<div class="stack"><label for="providerNickname">Account nickname</label><input id="providerNickname" bind:value={connectNickname} maxlength="40" placeholder="e.g. Home Lab / second account" /><small class="muted">Use a short name, not your email or API key.</small></div>{/if}
@@ -660,14 +667,6 @@
 				{#if extraProvider && !managedConnections}
 					<p class="muted">{providerNotice?.connectionNotice || 'Confirm a billing-disabled free account.'} {#if providerNotice?.providerDocs}<a href={providerNotice.providerDocs} target="_blank" rel="noopener noreferrer">Official provider limits</a>{/if}</p>
 					<label class="row"><input type="checkbox" bind:checked={noPaidFallbackConfirmed}/><span>No paid balance, payment method, BYOK or auto top-up; I understand the free service limitations.</span></label>
-					{#if batchProvider}
-						{#if providerNotice?.freeCredentialRequirement}
-							<label class="row"><input type="checkbox" bind:checked={freeCredentialConfirmed}/><span>{providerNotice.freeCredentialRequirement}</span></label>
-							<small class="muted">Confirm the credential type in the provider dashboard. Cove does not claim to have verified your account or quota until live evidence becomes available.</small>
-						{:else}
-							<p class="muted">Provider-specific free credential requirements unavailable. Connection blocked.</p>
-						{/if}
-					{/if}
 				{/if}
 				{#if managedConnections}<label class="row"><input type="checkbox" bind:checked={verifyConnection}/><span>Run one small free-only connection test before saving this account.</span></label>{/if}
 				{#if connectError}
@@ -679,7 +678,7 @@
 				{#if companionProvider}<a class="btn quiet" href="/cove/quotas">Configure dashboard readings in Quotas</a>{/if}
 
 				<div class="row">
-					<button class="btn" type="button" disabled={!isAdmin || connectBusy || providerMutationBusy || (extraProvider && !noPaidFallbackConfirmed) || (batchProvider && (!freeCredentialConfirmed || !providerNotice?.freeCredentialKind)) || (managedConnections && (!connectNickname.trim() || !verifyConnection || !freeConfirmed))} on:click={submitConnect}>
+					<button class="btn" type="button" disabled={!isAdmin || connectBusy || providerMutationBusy || (extraProvider && !noPaidFallbackConfirmed) || batchProvider || (managedConnections && (!connectNickname.trim() || !verifyConnection || !freeConfirmed))} on:click={submitConnect}>
 						<svg aria-hidden="true"><use href="#i-check"></use></svg>
 						{connectBusy ? 'Testing and saving…' : managedConnections ? 'Test & add account' : 'Save provider connection'}
 					</button>

@@ -65,7 +65,7 @@ from .policy import (
 )
 from .quotas import QuotaCollector
 from .free_provider_directory import ADDITIONAL_FIXED_MODELS, BATCH_CREDENTIAL_KINDS, DIRECT_PROVIDER_DETAILS, PROVIDER_RESEARCH
-from .free_credential import bind_free_credential
+from .free_credential import UNVERIFIED_PLANS, bind_free_credential
 from .policy import batch_credential_current, clod_catalog_for, kilo_catalog_for, routeway_catalog_for
 from .router import COMBO_PREFIX, MODEL_PREFIX, SUBSCRIPTION_PREFIX, CoveModelRouter, route_kind
 from free_claude_code.providers.openai_codex.auth import saved_connection_state
@@ -325,6 +325,8 @@ class CoveService:
                     if public_key in LOCAL_PROVIDERS
                     else "Provider credentials/configuration not present."
                 )
+            elif public_key in UNVERIFIED_PLANS:
+                state, reason = "unverified", UNVERIFIED_PLANS[public_key]
             elif public_key in BATCH_CREDENTIAL_KINDS and not batch_credential_current(settings, fcc_id, flags):
                 state = "unverified"
                 reason = "The exact saved credential needs a new free-plan confirmation before any model can be tested."
@@ -362,13 +364,14 @@ class CoveService:
                 "disconnected": bool(flags.get("disconnected")),
                 "deleted": bool(flags.get("deleted")),
                 "canDelete": bool(not flags.get("deleted") and (configured_effective or flags.get("disconnected")) and (not public_key.startswith("custom_") or flags.get("guarded_account_family") in GUARDS)),
-                "canReconnect": bool(flags.get("disconnected") and not flags.get("deleted") and not flags.get("pending_restart") and (configured or flags.get("guarded_account_family") in GUARDS)),
+                "canReconnect": bool(public_key not in UNVERIFIED_PLANS and flags.get("disconnected") and not flags.get("deleted") and not flags.get("pending_restart") and (configured or flags.get("guarded_account_family") in GUARDS)),
                 "local": public_key in LOCAL_PROVIDERS,
                 "providerDocs": DIRECT_PROVIDER_DETAILS.get(public_key, (None, None))[0],
                 "connectionNotice": DIRECT_PROVIDER_DETAILS.get(public_key, (None, None))[1],
+                "verificationReason": UNVERIFIED_PLANS.get(public_key),
                 "freeCredentialKind": BATCH_CREDENTIAL_KINDS.get(public_key, (None, None))[0],
                 "freeCredentialRequirement": BATCH_CREDENTIAL_KINDS.get(public_key, (None, None))[1],
-                "freeConfirmed": free_confirmed,
+                "freeConfirmed": free_confirmed and public_key not in UNVERIFIED_PLANS,
                 "localEnabled": local_enabled,
                 "baseUrl": base_url,
                 "freeModels": len(free_models),
@@ -619,6 +622,8 @@ class CoveService:
             raise HTTPException(400, "Enter the dedicated free credential and confirm its exact provider-specific plan before saving. Existing credentials cannot be silently re-attested.")
         if batch_req is not None and (not free_confirmed or body.get("noPaidFallbackConfirmed") is not True):
             raise HTTPException(400, "Confirm the free-only account with no paid balance or fallback.")
+        if public_key in UNVERIFIED_PLANS:
+            raise HTTPException(403, UNVERIFIED_PLANS[public_key])
         # Store only a salted binding, never a raw credential in Cove state.
         binding = bind_free_credential(key) if batch_req is not None else None
 
@@ -768,6 +773,10 @@ class CoveService:
         flags = self.store.provider_state(key)
         if flags.get("pending_restart") or not flags.get("disconnected") or flags.get("deleted"):
             raise HTTPException(409, "Use provider onboarding for a new connection.")
+        if key in UNVERIFIED_PLANS:
+            raise HTTPException(403, UNVERIFIED_PLANS[key])
+        if key in BATCH_CREDENTIAL_KINDS and not batch_credential_current(self.settings_of(services), key, flags):
+            raise HTTPException(409, "The saved credential has changed. Verify this connection again.")
         if key.startswith("custom_"):
             from .guarded_accounts import admitted_account
             restored = dict(flags, local_enabled=True, free_confirmed=True)
