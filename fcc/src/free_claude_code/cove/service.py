@@ -48,6 +48,9 @@ from free_claude_code.core.openai_responses import OpenAIResponsesRequest
 
 from .policy import (
     LOCAL_PROVIDERS,
+    EXISTING_4274_ROUTES,
+    TEST_PROBE_REF,
+    live_chat_passed,
     PROVIDER_LABELS,
     REMOTE_PROVIDERS,
     SUPPORTED_ENGINES,
@@ -68,7 +71,6 @@ from .store import CoveStore, DuplicateJobError, utc_now_iso
 from .testing import CAPABILITIES, run_capability_probe
 
 COOLDOWN_SECONDS = 60.0
-MAX_PROVIDER_TEST_MODELS = 8
 MAX_COMBO_TARGETS = 32
 
 # Account IDs are hex strings, never arbitrary strings.
@@ -244,13 +246,19 @@ class CoveService:
             }
             chat_test = tests.get("chat", {})
             item["status"] = chat_test.get("status", "untested")
-            item["testable"] = True
+            if chat_test.get("source") == "fixture" and item["status"] == "passed" and self.provider_mode == "live":
+                item["status"] = "fixture_only"
+            item["candidateReady"] = bool(el.free and el.configured and el.capabilities.get("chat"))
+            item["testable"] = item["candidateReady"]
             item["registered"] = (
-                "ready" if el.ready else el.state if ref in self.store.profiles() else None
+                el.state if ref in self.store.profiles() or ref in EXISTING_4274_ROUTES else None
             )
-            item["inProfiles"] = ref in self.store.profiles()
+            item["inProfiles"] = ref in self.store.profiles() or ref in EXISTING_4274_ROUTES
+            item["canAdd"] = bool(item["candidateReady"] and live_chat_passed(ref, self.store) and not item["registered"])
             item["cooldownSeconds"] = self.cooldown_remaining(ref)
             if item["cooldownSeconds"]:
+                item["testable"] = False
+                item["canAdd"] = False
                 item["state"] = "cooling"
                 item["ready"] = False
                 item["reason"] = f"Local retry cooldown: {item['cooldownSeconds']} seconds; provider quota reset may differ."
@@ -1313,7 +1321,12 @@ class CoveService:
             body["model"] = route_model
             body["stream"] = False
             req = ChatRequest.model_validate(body)
-            resp = await self.execute_chat(services, req, engine="chat")
+            # Internal synthetic probe only. Normal requests cannot set this context.
+            token = TEST_PROBE_REF.set(store_ref)
+            try:
+                resp = await self.execute_chat(services, req, engine="chat")
+            finally:
+                TEST_PROBE_REF.reset(token)
             raw = bytes(resp.body).decode("utf-8", errors="replace") if getattr(resp, "body", None) else "{}"
             try:
                 parsed = json.loads(raw)
@@ -1326,6 +1339,9 @@ class CoveService:
             capability, route_model, runner, source=self.provider_mode
         )
         if store_ref is not None:
+            if result.get("passed") and self.provider_mode == "live" and result.get("model") != store_ref:
+                result.update(status="failed", state="failed", passed=False,
+                              category="model_mismatch", detail="Live probe did not verify the exact requested model.")
             self.store.record_test_result(store_ref, capability, result)
         return result
 
@@ -1368,13 +1384,13 @@ class CoveService:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
             models, _ = self.free_models_for(services, pk, settings)
-            ready_models = [m for m in models if m["ready"]]
+            ready_models = [m for m in models if m.get("candidateReady")]
             if not ready_models:
                 raise HTTPException(
                     status_code=422,
                     detail={"code": "NO_READY_FREE_MODELS", "message": f"Provider '{pk}' has no ready free models to test."},
                 )
-            refs = [m["id"] for m in ready_models[:MAX_PROVIDER_TEST_MODELS]]
+            refs = [m["id"] for m in ready_models]
             label = pk
         else:
             cid = target_id
@@ -1426,11 +1442,22 @@ class CoveService:
                         "results": results,
                     })
                 else:
+                    self.store.update_job(job_id, {"total": len(refs), "results": {}, "not_tested": len(refs)})
                     for ref in refs:
-                        r = await self._run_single_test(services, f"{MODEL_PREFIX}{ref}", capability, store_ref=ref)
+                        try:
+                            r = await self._run_single_test(services, f"{MODEL_PREFIX}{ref}", capability, store_ref=ref)
+                        except Exception as exc:
+                            r = {"status": "failed", "state": "failed", "passed": False,
+                                 "http_status": 0, "category": "transport", "source": self.provider_mode,
+                                 "model": None, "requested_model": f"{MODEL_PREFIX}{ref}",
+                                 "detail": redact_secrets(f"{type(exc).__name__}: {exc}")[:300],
+                                 "tested_at": utc_now_iso()}
+                            self.store.record_test_result(ref, capability, r)
                         results[ref] = r
-                        if r.get("category") == "quota":
-                            break
+                        # Always continue, including quota/transport/provider errors. One attempt per model.
+                        self.store.update_job(job_id, {"total": len(refs), "results": results,
+                                                       "not_tested": len(refs) - len(results),
+                                                       "message": f"Tested {len(results)}/{len(refs)} models."})
                     passed_count = sum(1 for r in results.values() if r["passed"])
                     first = next(iter(results.values()))
                     self.store.update_job(job_id, {

@@ -6,6 +6,8 @@ and the model passes a documented free-tier rule.
 """
 
 import os
+from contextvars import ContextVar
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -240,6 +242,40 @@ TESTED_4274 = frozenset({
 })
 
 
+# Preserve the four already deployed testing routes; newly discovered routes require
+# an exact successful live chat test and explicit profile addition.
+EXISTING_4274_ROUTES = TESTED_4274 | {"llamacpp/qwen3-4b-q4km"}
+TEST_PROBE_REF: ContextVar[str | None] = ContextVar("cove_internal_test_probe_ref", default=None)
+
+
+def live_chat_passed(ref: str, store) -> bool:
+    test = store.test_results(ref).get("chat", {})
+    if not (
+        test.get("status") == "passed"
+        and test.get("passed") is True
+        and test.get("source") == "live"
+        and test.get("model") == ref
+        and test.get("requested_model") == "cove:model:" + ref
+    ):
+        return False
+    # A changed provider connection requires a fresh test.
+    provider = fcc_to_public_provider(ref.partition("/")[0])
+    connected = store.provider_state(provider).get("connected_at")
+    if connected:
+        try:
+            if datetime.fromisoformat(test["tested_at"]) < datetime.fromisoformat(connected):
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+    return True
+
+
+def normally_admitted(ref: str, store) -> bool:
+    return ref in EXISTING_4274_ROUTES or (
+        live_chat_passed(ref, store) and ref in store.profiles()
+    )
+
+
 def openrouter_catalog_for(settings: Settings, store) -> dict[str, bool]:
     """Admit only a confirmed native OpenRouter connection to its official endpoint."""
     ps = settings.providers.get("open_router")
@@ -365,7 +401,13 @@ def evaluate_route(
     elif not configured:
         state = "unconfigured"
     elif ready:
-        state = "ready"
+        if TEST_PROBE_REF.get() == ref or normally_admitted(ref, store):
+            state = "ready"
+        else:
+            ready = False
+            state = "awaiting_add" if live_chat_passed(ref, store) else "test_required"
+            reason = ("Passed live chat test. Add to profiles to use this model."
+                      if state == "awaiting_add" else "A successful live chat test is required before adding this model.")
     else:
         state = "ineligible"
 
@@ -402,6 +444,8 @@ def check_engine_model(
         return False, "PROVIDER_NOT_CONFIGURED", eligibility.reason
     if not eligibility.capabilities.get("chat"):
         return False, "MODEL_CHAT_UNSUPPORTED", "Model is not a chat model."
+    if not eligibility.ready:
+        return False, "MODEL_APPROVAL_REQUIRED", eligibility.reason
     if engine in {"claude", "codex", "opencode", "antigravity"} and not eligibility.capabilities.get("code"):
         return (
             False,

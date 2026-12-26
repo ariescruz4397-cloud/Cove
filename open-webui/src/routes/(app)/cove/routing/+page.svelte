@@ -575,12 +575,12 @@
 				<button class="btn quiet" type="button" on:click={() => loadCatalog()} disabled={catalogBusy}>
 					{catalogBusy ? 'Loading…' : 'Search catalog'}
 				</button>
-				<button class="btn quiet" type="button" on:click={scanCatalog}>Test provider chat models</button>
+				<button class="btn quiet" type="button" on:click={scanCatalog} disabled={catalogPage?.scan?.running}>Test all free models</button>
 			</div>
 			{#if catalogPage}
 				<div class="row">
 					<span class="badge ok">{catalogPage.models?.length || 0} free models</span>
-					<span class="badge info">{catalogPage.excludedNonFree || 0} non-free models excluded</span>
+					<span class="badge info">{catalogPage.excludedNonFree || 0} ineligible models excluded</span>
 					<span class="badge">source: {catalogPage.source}</span>
 				</div>
 				{#if catalogPage.scan}
@@ -621,10 +621,10 @@
 										<button
 											class="btn quiet"
 											type="button"
-											disabled={!isAdmin || !m.free || !m.configured || !!m.registered}
+											disabled={!isAdmin || !m.canAdd}
 											on:click={() => addCatalogModel(m)}
 										>
-											{m.registered ? 'Added to profiles' : 'Add free route'}
+											{m.registered ? 'Added to profiles' : m.canAdd ? 'Add passed model' : 'Pass live test first'}
 										</button>
 									</td>
 								</tr>

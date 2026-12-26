@@ -140,7 +140,7 @@
 												class="btn quiet"
 												type="button"
 												style="padding:2px 6px;font-size:11px"
-												disabled={!m.ready || !!testBusyId}
+												disabled={!m.testable || !!testBusyId}
 												title={[m.tests?.[cap]?.source || 'untested', m.tests?.[cap]?.tested_at, friendlyCoveText(m.tests?.[cap]?.detail || m.tests?.[cap]?.category), cap === 'code' ? 'Function-call probe; not a CLI build' : 'Synthetic capability fixture'].filter(Boolean).join(' · ')}
 												on:click={() => runModelTest(m, cap)}
 											>

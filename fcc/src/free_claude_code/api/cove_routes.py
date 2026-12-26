@@ -205,7 +205,7 @@ async def routing_catalog(
         if job and job.get("kind") == "test" and job.get("target") == public_key:
             last_scan = {
                 "done": len(job.get("results") or {}),
-                "total": len(job.get("results") or {}) or 1,
+                "total": job.get("total") or len(job.get("results") or {}) or 1,
                 "running": job.get("status") == "running",
                 "reason": job.get("message"),
             }
@@ -246,7 +246,7 @@ async def add_catalog_model(
     fcc_id = public_to_fcc_provider(public_key)
     raw_model = str(body.get("model") or "").strip()
     ref = raw_model if "/" in raw_model and raw_model.split("/", 1)[0] == fcc_id else f"{fcc_id}/{raw_model}"
-    from free_claude_code.cove.policy import evaluate_route
+    from free_claude_code.cove.policy import evaluate_route, live_chat_passed
 
     el = evaluate_route(cove.settings_of(services), ref, store=cove.store)
     if not el.free:
@@ -258,6 +258,11 @@ async def add_catalog_model(
         raise HTTPException(
             status_code=422,
             detail={"code": "PROVIDER_NOT_CONFIGURED", "message": el.reason},
+        )
+    if not el.capabilities.get("chat") or not live_chat_passed(ref, cove.store):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "LIVE_CHAT_TEST_REQUIRED", "message": "Pass a live chat test for this exact free model before adding it."},
         )
     cove.store.add_profile(ref)
     return {"added": True, "ref": ref, "profile": f"model:{ref}"}

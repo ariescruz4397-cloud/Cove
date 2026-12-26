@@ -41,11 +41,11 @@ class CatalogTests(unittest.TestCase):
         now[0] = 120
         self.assertEqual(c.models(), {})
     def test_policy_rejects_paid_or_stale_and_requires_confirmed_official_connection(self):
-        store = SimpleNamespace(provider_state=lambda key: {"free_confirmed": True})
+        store = SimpleNamespace(provider_state=lambda key: {"free_confirmed": True}, test_results=lambda ref: {}, profiles=lambda: {})
         settings = SimpleNamespace(providers={"open_router": SimpleNamespace(base_url="https://openrouter.ai/api/v1")},
                                    custom_provider=lambda key: None)
         with patch.object(policy, "provider_configured", return_value=True), patch.object(policy, "verified_openrouter_models", return_value={"lab/chat:free": True, "lab/only-chat:free": False}):
-            self.assertTrue(policy.evaluate_route(settings, "open_router/lab/chat:free", store=store).ready)
+            self.assertTrue(policy.evaluate_route(settings, "open_router/lab/chat:free", store=store).free)
             self.assertFalse(policy.evaluate_route(settings, "open_router/lab/only-chat:free", store=store).capabilities["code"])
             for mid in ("lab/paid", "lab/unknown:free"):
                 self.assertFalse(policy.evaluate_route(settings, "open_router/"+mid, store=store).free)

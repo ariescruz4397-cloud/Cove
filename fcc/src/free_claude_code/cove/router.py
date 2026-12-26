@@ -137,6 +137,8 @@ class CoveModelRouter(ModelRouter):
             raise InvalidRequestError(f"Provider is not configured for '{ref}': {el.reason}")
         if not el.capabilities.get("chat"):
             raise InvalidRequestError(f"Model '{ref}' is not a chat model.")
+        if not el.ready:
+            raise InvalidRequestError(f"Model '{ref}' requires approval: {el.reason}")
 
         if self._service.is_cooled_down(ref):
             raise InvalidRequestError("Pinned free model is cooling down. Retry later or select another route.")
