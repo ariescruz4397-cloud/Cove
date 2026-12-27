@@ -21,6 +21,7 @@ from .paths import validate_id, confined_path
 from .sandbox import clean_subprocess_env
 from .cli_runner import OfficialCliEngineRunner
 from .host_diagnostics import requested as diagnostics_requested, permitted as diagnostics_permitted
+from .deploy_requests import AGENT_HINT
 from .store import CoveWorkspaceStore, DuplicateOperationError, utc_now_iso
 
 WORKER_SCRIPT = Path(__file__).resolve().parent / 'worker.py'
@@ -264,10 +265,14 @@ class CoveOrchestrator:
 
         mode = mode or ('chat' if engine == 'chat' else 'code')
         host_diagnostics = self._authorize_diagnostics(user, engine, mode, prompt)
-        if host_diagnostics and project_id:
-            owned = self.store.get_project(user.id, project_id)
-            if not owned or owned.get('mode') != 'code':
-                raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'Diagnostics require an owned Code workspace.')
+        owned = self.store.get_project(user.id, project_id) if project_id else None
+        if host_diagnostics and project_id and (not owned or owned.get('mode') != 'code'):
+            raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'Diagnostics require an owned Code workspace.')
+        # Server-owned per-project opt-in; ordinary chat and nonadmins never inherit access.
+        if (owned and owned.get('hostDiagnosticsEnabled') is True and owned.get('mode') == 'code'
+                and mode == 'code' and engine != 'chat' and getattr(user, 'role', None) == 'admin'
+                and diagnostics_permitted()):
+            host_diagnostics = True
 
         route_model = normalize_route_model(model, profile)
         if not route_model:
@@ -409,7 +414,7 @@ class CoveOrchestrator:
             'messages': self._extract_history(user.id, pid, prompt, saved_uploads),
             'fcc_base_url': self.adapter.base_url,
             'workspace_dir': str(workspace),
-            'cli_prompt': self._build_cli_prompt(user.id, pid, prompt, saved_uploads),
+            'cli_prompt': ((AGENT_HINT + '\n\n') if engine != 'chat' and mode == 'code' else '') + self._build_cli_prompt(user.id, pid, prompt, saved_uploads),
             'host_diagnostics': host_diagnostics,
             'max_steps': 14 if engine != 'chat' else 1,
             'timeout_seconds': cove_worker_timeout(),

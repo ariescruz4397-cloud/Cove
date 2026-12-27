@@ -166,6 +166,11 @@ class CoveWorkspaceStore:
         if h.get('nonce'):
             cp = self.checkpoint_manifest(owner_id, pid, str(h['rev']))
             handoff = {'nonce': h['nonce'], 'rev': h['rev'], 'reason': h.get('reason') or '', 'exists': cp is not None}
+        review = rec.get('deploymentReview')
+        if isinstance(review, dict) and review.get('status') in ('pending-review', 'approved-awaiting-deployer'):
+            revision = (rec.get('checkpoints') or [{}])[-1].get('rev')
+            if review.get('revision') != revision:
+                review = {**review, 'status': 'stale'}
         out = {
             'id': pid,
             'title': rec.get('title'),
@@ -176,6 +181,8 @@ class CoveWorkspaceStore:
             'entryChosen': bool(rec.get('entryChosen')),
             'busy': bool(rec.get('busy')),
             'pendingPreview': bool(rec.get('pendingPreview')),
+            'hostDiagnosticsEnabled': rec.get('hostDiagnosticsEnabled') is True,
+            'deploymentReview': review,
             'messages': messages,
             'last': last,
             'files': [{'name': f['name'], 'path': f['name'], 'size': f['size']} for f in files],
@@ -190,7 +197,7 @@ class CoveWorkspaceStore:
     def update_project(self, owner_id: str, project_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {
             'title', 'entry', 'entryChosen', 'busy', 'pendingPreview', 'handoff',
-            'retryKey', 'profile', 'engine', 'lastJobId',
+            'retryKey', 'profile', 'engine', 'lastJobId', 'hostDiagnosticsEnabled', 'deploymentReview',
         }
         with self._lock:
             rec = self._get_project_record_locked(owner_id, project_id)

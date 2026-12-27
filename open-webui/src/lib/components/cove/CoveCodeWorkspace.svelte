@@ -71,6 +71,31 @@
 	let dialogUrl = '';
 	let dialogMeta = '';
 	let actionError = '';
+
+    let deploymentAction = false;
+    async function hostDiagnosticsPreference() {
+        if (!current?.id || busy || deploymentAction) return;
+        const id = current.id, enabled = !current.hostDiagnosticsEnabled;
+        if (enabled && !window.confirm('Allow read-only host diagnostics for this project? The selected AI model may read fresh host readings when relevant. No host writes, network or deployment permission is granted.')) return;
+        deploymentAction = true; actionError = '';
+        try {
+            await coveApi('/projects/' + encodeURIComponent(id) + '/host-diagnostics', {method:'PUT', body:{enabled}});
+            if (current?.id === id) await refreshBuild(id);
+        } catch (e) { actionError = extractCoveErrorMessage(e); }
+        finally { deploymentAction = false; }
+    }
+    async function deploymentDecision(action: 'review' | 'approve' | 'cancel') {
+        if (!current?.id || busy || deploymentAction) return;
+        const id = current.id, record = current.deploymentReview;
+        if (action === 'approve' && (!record || !window.confirm('Approve this exact checkpoint for private authenticated LAN deployment by the trusted host deployer? This does not start or expose the app yet.'))) return;
+        deploymentAction = true; actionError = '';
+        try {
+            await coveApi('/projects/' + encodeURIComponent(id) + '/deployment/' + action,
+                {method:'POST', ...(action !== 'review' ? {body:{digest:record.digest}} : {})});
+            if (current?.id === id) await refreshBuild(id);
+        } catch (e) { actionError = extractCoveErrorMessage(e); }
+        finally { deploymentAction = false; }
+    }
 	let loading = true;
 	let pollTimer: ReturnType<typeof setTimeout> | null = null;
 	let buildRequestVersion = 0;
@@ -635,6 +660,38 @@
 								{/if}
 							</div>
 						</div>
+
+                        {#if current?.id && $user?.role === 'admin'}
+                            <div class="composer-note">
+                                <button class="work-btn compact" type="button" disabled={busy || deploymentAction} aria-pressed={!!current.hostDiagnosticsEnabled} on:click={hostDiagnosticsPreference}>
+                                    {current.hostDiagnosticsEnabled ? 'Host diagnostics allowed' : 'Allow read-only host diagnostics'}
+                                </button>
+                                <button class="work-btn compact" type="button" disabled={busy || deploymentAction} on:click={() => deploymentDecision('review')}>Review deployment</button>
+                            </div>
+                            {#if current.deploymentReview}
+                                <div class="callout" role="region" aria-label="Deployment review">
+                                    <strong>{current.deploymentReview.status === 'approved-awaiting-deployer' ? 'Approved — awaiting trusted host deployment' : current.deploymentReview.status === 'cancelled' ? 'Deployment cancelled' : 'Deployment approval required'}</strong>
+                                    <p>{current.deploymentReview.plan.summary}</p>
+                                    <p>Runtime: {current.deploymentReview.plan.runtime} · Private LAN · Authentication required</p>
+                                    <p>Checkpoint: <code>{current.deploymentReview.revision}</code> · {current.deploymentReview.fileCount} files · {current.deploymentReview.bytes} bytes</p>
+                                    <details><summary>Proposed build, startup, health check and evidence</summary>
+                                        {#each current.deploymentReview.plan.build as command}<pre>{command}</pre>{/each}
+                                        <pre>{current.deploymentReview.plan.start}</pre>
+                                        <p>Health path: {current.deploymentReview.plan.healthPath}</p>
+                                        <p>Read-only host diagnostics requested: {current.deploymentReview.plan.hostDiagnostics ? 'Yes' : 'No'}</p>
+                                        <p>Agent-reported evidence (not yet independently verified): {current.deploymentReview.plan.testEvidence}</p>
+                                        <p>Review digest: <code style="overflow-wrap:anywhere">{current.deploymentReview.digest}</code></p>
+                                    </details>
+                                    {#if current.deploymentReview.status === 'pending-review'}
+                                        <button class="work-btn primary" type="button" disabled={busy || deploymentAction} on:click={() => deploymentDecision('approve')}>Approve deployment handoff</button>
+                                    {/if}
+                                    {#if ['pending-review','approved-awaiting-deployer'].includes(current.deploymentReview.status)}
+                                        <button class="work-btn compact" type="button" disabled={busy || deploymentAction} on:click={() => deploymentDecision('cancel')}>Cancel request</button>
+                                    {/if}
+                                    <p>No host command or port is enabled by this approval alone. The trusted host deployer must validate and publish the approved artifact.</p>
+                                </div>
+                            {/if}
+                        {/if}
 						<p class="composer-note">Private MacNAS projects · Verified free routes only</p>
 					</div>
 				</div>

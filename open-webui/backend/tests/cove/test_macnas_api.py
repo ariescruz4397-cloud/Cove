@@ -96,3 +96,50 @@ class DiagnosticAPI(unittest.IsolatedAsyncioTestCase):
         await self.post(expected=403,id=project['id'])
         await self.post('code/retry',404,id=project['id'])
         self.assertEqual(self.runner.run_engine_job.await_count,1)
+
+    async def test_scoped_diagnostics_preference(self):
+        pid = await self.post(text='ordinary build')
+        run = self.runner.run_engine_job
+        self.assertNotIn('host_diagnostics', run.call_args.kwargs)
+        self.user.role='user'
+        r=await self.client.put(f'projects/{pid}/host-diagnostics',json={'enabled':True})
+        self.assertEqual(r.status_code,403)
+        self.user.role='admin'
+        r=await self.client.put(f'projects/{pid}/host-diagnostics',json={'enabled':True})
+        self.assertEqual(r.status_code,200,r.text)
+        await self.post(id=pid,text='inspect my server')
+        self.assertIs(run.call_args.kwargs['host_diagnostics'],True)
+        r=await self.client.put(f'projects/{pid}/host-diagnostics',json={'enabled':False})
+        self.assertEqual(r.status_code,200,r.text)
+        await self.post(id=pid,text='ordinary code command')
+        self.assertNotIn('host_diagnostics',run.call_args.kwargs)
+
+    async def test_deployment_review_approval_routes(self):
+        import json
+        p=self.store.create_project(self.user.id,title='Pulse fixture',mode='code',engine='codex',profile='cove:model:groq/qa')
+        pid=p['id']
+        workspace=self.store.workspace_dir(self.user.id,pid)
+        plan={'version':1,'runtime':'python-fastapi','summary':'Private fixture',
+              'build':[],'start':'uvicorn backend.main:app','healthPath':'/health',
+              'access':'private-lan','authentication':'required','hostDiagnostics':False,'testEvidence':'Fixture only'}
+        (workspace/'cove-deploy.json').write_text(json.dumps(plan))
+        (workspace/'app.py').write_text('never execute this')
+        self.store.save_checkpoint(self.user.id,pid)
+        self.user.role='user'
+        r=await self.client.post(f'projects/{pid}/deployment/review')
+        self.assertEqual(r.status_code,403)
+        self.user.role='admin'
+        r=await self.client.post(f'projects/{pid}/deployment/review')
+        self.assertEqual(r.status_code,200,r.text)
+        rec=r.json()['review']
+        self.assertEqual(rec['status'],'pending-review')
+        r=await self.client.post(f'projects/{pid}/deployment/approve',json={'digest':'wrong'})
+        self.assertEqual(r.status_code,422)
+        r=await self.client.post(f'projects/{pid}/deployment/approve',json={'digest':rec['digest']})
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.json()['review']['status'],'approved-awaiting-deployer')
+        self.adapter.validate_route.assert_not_called()
+        self.runner.run_engine_job.assert_not_called()
+        self.user.id='other'
+        r=await self.client.post(f'projects/{pid}/deployment/cancel',json={'digest':rec['digest']})
+        self.assertEqual(r.status_code,404)

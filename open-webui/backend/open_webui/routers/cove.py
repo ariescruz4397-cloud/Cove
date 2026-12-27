@@ -16,13 +16,15 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from open_webui.cove.adapter import FccAdapterError, FccPrivateAdapter
 from open_webui.cove.config import COVE_ENGINES, ENGINE_LABELS, cove_data_root, cove_sandbox_timeout
 from open_webui.cove.paths import clean_relative_path, confined_path
 from open_webui.cove.service import CoveOrchestrator, CoveServiceError, static_preview_check
 from open_webui.cove.store import CoveWorkspaceStore
+from open_webui.cove.host_diagnostics import permitted as diagnostics_permitted
+from open_webui.cove.deploy_requests import review as deployment_review, approve as deployment_approve, cancel as deployment_cancel
 from open_webui.utils.auth import get_admin_user, get_verified_user
 
 def _no_store(response: Response) -> None:
@@ -680,6 +682,66 @@ async def delete_code_project(
         if info.get('user_id') == user.id and info.get('project_id') == project_id:
             _TICKETS.pop(digest, None)
     return result
+
+
+
+# ----- Explicit project capability and managed deployment review -----
+
+class HostDiagnosticsPreference(BaseModel):
+    enabled: StrictBool
+
+
+class DeploymentDecision(BaseModel):
+    digest: str
+
+
+def _owned_idle_code(orch, user, project_id):
+    if getattr(user, 'role', None) != 'admin':
+        raise HTTPException(403, 'Administrator approval required.')
+    project = orch.store.get_project(user.id, project_id)
+    if not project or project.get('mode') != 'code':
+        raise HTTPException(404, 'Owned Code workspace not found.')
+    if project.get('busy') or project_id in getattr(orch, '_project_busy', {}):
+        raise HTTPException(409, 'Finish the active coding job first.')
+    return project
+
+
+@router.put('/projects/{project_id}/host-diagnostics')
+async def set_host_diagnostics(project_id: str, body: HostDiagnosticsPreference,
+                               user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    _owned_idle_code(orch, user, project_id)
+    if body.enabled and not diagnostics_permitted():
+        raise HTTPException(422, 'Host diagnostics unavailable on this installation.')
+    return {'chat': orch.store.update_project(user.id, project_id, {'hostDiagnosticsEnabled': body.enabled})}
+
+
+@router.post('/projects/{project_id}/deployment/review')
+async def review_deployment(project_id: str, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    _owned_idle_code(orch, user, project_id)
+    try:
+        return {'review': deployment_review(orch.store, user.id, project_id)}
+    except Exception as exc:
+        _raise(exc)
+
+
+@router.post('/projects/{project_id}/deployment/approve')
+async def approve_deployment(project_id: str, body: DeploymentDecision,
+                             user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    _owned_idle_code(orch, user, project_id)
+    try:
+        return {'review': deployment_approve(orch.store, user.id, project_id, body.digest)}
+    except Exception as exc:
+        _raise(exc)
+
+
+@router.post('/projects/{project_id}/deployment/cancel')
+async def cancel_deployment(project_id: str, body: DeploymentDecision,
+                            user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    _owned_idle_code(orch, user, project_id)
+    try:
+        return {'review': deployment_cancel(orch.store, user.id, project_id, body.digest)}
+    except Exception as exc:
+        _raise(exc)
 
 
 @router.get('/projects/file')
