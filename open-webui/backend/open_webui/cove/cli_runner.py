@@ -62,6 +62,7 @@ try:
         SANDBOX_INIT_SOURCE,
     )
     from .gateway_broker import ScopedGatewayBroker
+    from .host_diagnostics import prepare_bindings, PROMPT_INSTRUCTIONS
 except ImportError:
     from cli_spec import (  # type: ignore
         PINNED_VERSIONS,
@@ -92,6 +93,7 @@ except ImportError:
         SANDBOX_INIT_SOURCE,
     )
     from gateway_broker import ScopedGatewayBroker  # type: ignore
+    from host_diagnostics import prepare_bindings, PROMPT_INSTRUCTIONS  # type: ignore
 
 PACKAGE_EXPECTATIONS = {
     "claude": {
@@ -495,6 +497,7 @@ class OfficialCliEngineRunner:
         publish_cb: Callable[[dict[str, Any]], None] | None = None,
         is_stop_requested: Callable[[], bool] | None = None,
         register_proc: Callable[[Any | None], None] | None = None,
+        host_diagnostics: bool = False,
     ) -> dict[str, Any]:
         """Execute official CLI with checkpointed free-only quota/rate-limit handoff.
 
@@ -599,6 +602,11 @@ class OfficialCliEngineRunner:
                     f"Original task:\n{prompt}"
                 )
 
+            diagnostics_binds = []
+            if host_diagnostics and not is_fixture:
+                diagnostics_binds = await asyncio.to_thread(prepare_bindings, round_dir)
+                round_prompt = PROMPT_INSTRUCTIONS + '\n\n' + round_prompt
+
             # Choose effective --model arg: route_model must be acceptable as Cove model ID.
             sock_path = str(round_dir / "gateway.sock")
             broker = ScopedGatewayBroker(
@@ -626,6 +634,7 @@ class OfficialCliEngineRunner:
                 cli_dir=m_spec["cliDir"],
                 unix_sock_path=sock_path,
                 run_dir=round_dir,
+                extra_ro_binds=diagnostics_binds,
             )
 
             if publish_cb:

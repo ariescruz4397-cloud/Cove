@@ -20,6 +20,7 @@ from .config import COVE_ENGINES, cove_data_root, cove_sandbox_timeout, cove_wor
 from .paths import validate_id, confined_path
 from .sandbox import clean_subprocess_env
 from .cli_runner import OfficialCliEngineRunner
+from .host_diagnostics import requested as diagnostics_requested, enabled as diagnostics_enabled
 from .store import CoveWorkspaceStore, DuplicateOperationError, utc_now_iso
 
 WORKER_SCRIPT = Path(__file__).resolve().parent / 'worker.py'
@@ -250,6 +251,13 @@ class CoveOrchestrator:
         if len(prompt) > 200_000:
             raise CoveServiceError(422, 'PROMPT_TOO_LARGE', 'Message exceeds the 200,000 character limit.')
 
+        host_diagnostics = diagnostics_requested(prompt)
+        if host_diagnostics:
+            if getattr(user, 'role', None) != 'admin' or engine == 'chat' or mode == 'chat':
+                raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'MacNAS diagnostics require an authenticated administrator coding job.')
+            if not diagnostics_enabled():
+                raise CoveServiceError(422, 'HOST_DIAGNOSTICS_DISABLED', 'MacNAS diagnostics are not enabled on this host.')
+
         route_model = normalize_route_model(model, profile)
         if not route_model:
             raise CoveServiceError(422, 'MODEL_REQUIRED', 'Select an explicit free model or free-only combo before sending.')
@@ -392,6 +400,7 @@ class CoveOrchestrator:
             'fcc_base_url': self.adapter.base_url,
             'workspace_dir': str(workspace),
             'cli_prompt': self._build_cli_prompt(user.id, pid, prompt, saved_uploads),
+            'host_diagnostics': host_diagnostics,
             'max_steps': 14 if engine != 'chat' else 1,
             'timeout_seconds': cove_worker_timeout(),
             'sandbox_timeout': cove_sandbox_timeout(),
@@ -521,6 +530,7 @@ class CoveOrchestrator:
                 publish_cb=publish,
                 is_stop_requested=lambda: js.stop_requested,
                 register_proc=register_proc,
+                **({'host_diagnostics': True} if spec.get('host_diagnostics') is True else {}),
             )
             js.cli_meta = {
                 'handoffs': result.get('handoffs') or [],

@@ -1,0 +1,11 @@
+# MacNAS read-only host diagnostics candidate
+
+Why: the MacNAS Pulse project runs inside a genuine OS sandbox on MacNAS. It cannot see the host mount, network, or health state. Aries approved read-only MacNAS diagnostics plus isolated builds, not unrestricted SSH, remote shell, deployment or root.
+
+- Disabled by default. Deployment may set COVE_ENABLE_HOST_DIAGNOSTICS=1 on the existing unprivileged OWUI process only after independent validation.
+- An authenticated admin explicitly starts a code-mode message with /macnas. Server-owned role and capability validation rejects ordinary chat, nonadmins and disabled installations before routing or creating a job. Normal build prompts have no host diagnostics.
+- Each authorized round runs only literal, fixed read-only commands with an empty/minimal non-secret environment, no shell, finite timeouts. Only fixed local Cove health URLs; no request-specified host, network, URL, file or argument.
+- A timestamped JSON snapshot and fixed reader are bound read-only outside /workspace. The model can run python3 /run/cove-macnas.py list, or use system, uptime, cpu, memory, disk, network, temperature, cove-health or all. Each command prints captured host readings; it does not open a generic command socket or run a new command on demand. A new explicitly opted-in job produces fresh readings. No credential, environment, process command line, SSH key, paid request or service-control command is collected.
+- Build remains non-root, staged, and network-isolated. The diagnostic files are in the private job round directory and are never copied into workspace output/checkpoints by the host; the model can deliberately cite readings in its response, so only administrator opt-in should be used. This is not a deployment feature.
+
+Independent QA: verify allowed admin code prompt, denied nonadmin/chat/disabled prompt, non-opted job unchanged, genuine bwrap and nested Codex reader, no writable host bind or host socket, fixed argv/no shell/no input interpolation, unavailable sensor/status handling, disk mount distinction, output limits, job cleanup, and all existing sandbox/free-only regressions. No live model calls or server changes for testing. Use Graphify locally as appropriate.
