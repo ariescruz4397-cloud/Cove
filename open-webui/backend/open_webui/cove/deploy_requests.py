@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import unicodedata
+from uuid import uuid4
 from pathlib import Path
 from typing import Any
 
-from .paths import clean_relative_path, confined_path
+from .paths import clean_relative_path, confined_path, validate_id
 from .store import utc_now_iso
 
 PLAN = 'cove-deploy.json'
@@ -43,15 +46,26 @@ AGENT_HINT = (
 
 
 def _text(value, name, limit=1024):
-    if not isinstance(value, str) or len(value) > limit or not value.strip() or '\x00' in value:
+    if not isinstance(value, str) or len(value) > limit or not value.strip() or any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs', 'Zl', 'Zp') for c in value):
         raise ValueError(f'Invalid deployment plan {name}.')
     return value.strip()
+
+
+def _parse(raw):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError('Duplicate field.')
+        return dict(pairs)
+    try:
+        return json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ValueError('Expected valid UTF-8 JSON with unique fields.') from None
 
 
 def validate_plan(raw: bytes) -> dict[str, Any]:
     if len(raw) > MAX_PLAN_BYTES:
         raise ValueError('Deployment plan is too large.')
-    d = json.loads(raw.decode('utf-8'))
+    d = _parse(raw)
     if not isinstance(d, dict) or set(d) != FIELDS:
         raise ValueError('Deployment plan must contain exactly the documented fields.')
     if type(d['version']) is not int or d['version'] != 1 or not isinstance(d['runtime'], str) or d['runtime'] not in RUNTIMES:
@@ -61,7 +75,7 @@ def validate_plan(raw: bytes) -> dict[str, Any]:
     if type(d['hostDiagnostics']) is not bool:
         raise ValueError('hostDiagnostics must be a boolean.')
     path = _text(d['healthPath'], 'healthPath', 160)
-    if not re.fullmatch(r'/[a-zA-Z0-9_./-]*', path) or '//' in path or '..' in path.split('/'):
+    if not re.fullmatch(r'/[a-zA-Z0-9_./-]*', path) or '//' in path or set(path.split('/')) & {'.', '..'}:
         raise ValueError('Health path must be a local absolute path without query, traversal or host.')
     build = d['build']
     if not isinstance(build, list) or len(build) > 12:
@@ -72,8 +86,38 @@ def validate_plan(raw: bytes) -> dict[str, Any]:
             'healthPath': path, 'testEvidence': _text(d['testEvidence'], 'test evidence', 2000)}
 
 
+def _bounded_read(path, limit):
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError('Expected a regular checkpoint file.')
+    with path.open('rb') as f:
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('Checkpoint metadata exceeds size limit.')
+    return raw
+
+
+def _inventory(base, names):
+    # Inspect every entry without following links or silently skipping unreadable paths.
+    allowed_dirs = {p.as_posix() for name in names for p in Path(name).parents}
+    pending = [base]
+    seen = set()
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                f = Path(entry.path)
+                name = f.relative_to(base).as_posix()
+                if entry.is_dir(follow_symlinks=False) and name in allowed_dirs:
+                    pending.append(f)
+                elif entry.is_file(follow_symlinks=False) and name in names:
+                    seen.add(name)
+                else:
+                    raise ValueError('Checkpoint contains unexpected files, links or directories.')
+    if seen != set(names):
+        raise ValueError('Checkpoint contains missing files.')
+
+
 def _hash_file(path: Path, expected_size: int) -> str:
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != expected_size:
+    if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size != expected_size:
         raise ValueError('Saved checkpoint file no longer matches manifest.')
     h = hashlib.sha256()
     total = 0
@@ -100,9 +144,17 @@ def reviewed_snapshot(store, owner: str, project_id: str) -> dict[str, Any]:
     rev = store.latest_checkpoint_rev(owner, project_id)
     if not rev:
         raise ValueError('No saved checkpoint. Build and test the project first.')
-    manifest = store.checkpoint_manifest(owner, project_id, rev)
-    base = store.snapshot_base_dir(owner, project_id, rev)
-    rows = (manifest or {}).get('files')
+    if validate_id(rev) != rev or rev == 'current':
+        raise ValueError('Invalid checkpoint revision.')
+    parent = store.project_dir(owner, project_id) / 'checkpoints'
+    root = parent / rev
+    if parent.is_symlink() or root.is_symlink():
+        raise ValueError('Invalid checkpoint root.')
+    manifest = _parse(_bounded_read(root / 'manifest.json', 4 * 1024 * 1024))
+    if not isinstance(manifest, dict) or manifest.get('rev') != rev:
+        raise ValueError('Invalid checkpoint manifest revision.')
+    base = root / 'files'
+    rows = manifest.get('files')
     if not isinstance(rows, list) or not rows or len(rows) > MAX_FILES:
         raise ValueError('Checkpoint has no reviewable bounded file manifest.')
     if base.is_symlink() or not base.is_dir():
@@ -113,7 +165,12 @@ def reviewed_snapshot(store, owner: str, project_id: str) -> dict[str, Any]:
         if not isinstance(row, dict):
             raise ValueError('Invalid checkpoint manifest.')
         name = row.get('name')
-        if not isinstance(name, str) or clean_relative_path(name) != name or name in verified:
+        try:
+            valid = (_text(name, 'filename', 512) == name and len(name.split('/')) <= 32
+                     and clean_relative_path(name) == name and name not in verified)
+        except ValueError:
+            valid = False
+        if not valid:
             raise ValueError('Invalid checkpoint file path.')
         size, sha = row.get('size'), row.get('sha256')
         if type(size) is not int or size < 0 or size > MAX_FILE_BYTES or not isinstance(sha, str) or not re.fullmatch(r'[a-f0-9]{64}', sha):
@@ -121,27 +178,27 @@ def reviewed_snapshot(store, owner: str, project_id: str) -> dict[str, Any]:
         total += size
         if total > MAX_BYTES:
             raise ValueError('Checkpoint exceeds the managed release size limit.')
-        path = confined_path(base, name, must_exist=True)
-        if _hash_file(path, size) != sha:
-            raise ValueError('Checkpoint hash verification failed.')
         verified[name] = {'name': name, 'size': size, 'sha256': sha}
     if PLAN not in verified or verified[PLAN]['size'] > MAX_PLAN_BYTES:
         raise ValueError('Ask Cove to prepare cove-deploy.json and save a deployment checkpoint first.')
-    plan_raw = confined_path(base, PLAN, must_exist=True).read_bytes()
+    if len(verified) < 2:
+        raise ValueError('Save the project files alongside the deployment plan.')
+    _inventory(base, verified)
+    for name, row in verified.items():
+        if _hash_file(confined_path(base, name, must_exist=True), row['size']) != row['sha256']:
+            raise ValueError('Checkpoint hash verification failed.')
+    # A failed or interrupted edit can leave newer work without a new revision.
+    # Check the workspace for drift but never source operator files from it.
+    workspace = store.workspace_dir(owner, project_id)
+    if workspace.is_symlink() or not workspace.is_dir():
+        raise ValueError('Current workspace unavailable.')
+    _inventory(workspace, verified)
+    for name, row in verified.items():
+        if _hash_file(confined_path(workspace, name, must_exist=True), row['size']) != row['sha256']:
+            raise ValueError('Workspace changed. Save a fresh deployment checkpoint.')
+    plan_raw = _bounded_read(base / PLAN, MAX_PLAN_BYTES)
     if hashlib.sha256(plan_raw).hexdigest() != verified[PLAN]['sha256']:
         raise ValueError('Deployment plan changed during review.')
-    # Refuse files omitted from manifest, including links; never include workspace contents
-    # outside the approved immutable checkpoint in the operator handoff.
-    actual = set()
-    for f in base.rglob('*'):
-        if f.is_symlink():
-            raise ValueError('Checkpoint contains a symbolic link.')
-        if f.is_file():
-            actual.add(f.relative_to(base).as_posix())
-        if len(actual) > MAX_FILES:
-            raise ValueError('Too many checkpoint files.')
-    if actual != set(verified):
-        raise ValueError('Checkpoint contains unverified files.')
     plan = validate_plan(plan_raw)
     payload = {'projectId': project_id, 'revision': rev, 'plan': plan,
                'files': [verified[n] for n in sorted(verified)]}
@@ -149,41 +206,63 @@ def reviewed_snapshot(store, owner: str, project_id: str) -> dict[str, Any]:
     return {**payload, 'digest': digest, 'fileCount': len(verified), 'bytes': total}
 
 
+def _matching(record, snap):
+    return all(record.get(k) == v for k, v in snap.items() if k != 'files')
+
+
 def review(store, owner: str, project_id: str) -> dict:
+    existing = (store.get_project(owner, project_id) or {}).get('deploymentReview')
     snap = reviewed_snapshot(store, owner, project_id)
-    project = store.get_project(owner, project_id)
-    existing = project.get('deploymentReview') or {}
-    if existing.get('digest') == snap['digest'] and existing.get('status') in ('pending-review', 'approved-awaiting-deployer'):
-        return existing
-    record = {k: v for k, v in snap.items() if k != 'files'}
-    record.update(status='pending-review', requestedAt=utc_now_iso())
-    store.update_project(owner, project_id, {'deploymentReview': record})
-    return record
+    if (existing and _matching(existing, snap) and existing.get('requestId')
+            and existing.get('status') in ('pending-review', 'approved-awaiting-deployer')):
+        record = existing
+    else:
+        record = {k: v for k, v in snap.items() if k != 'files'}
+        record.update(requestId=uuid4().hex, status='pending-review', requestedAt=utc_now_iso())
+    store.commit_review(owner, project_id, existing, record)
+    return {**record, 'files': snap['files']}
 
 
-def approve(store, owner: str, project_id: str, digest: str) -> dict:
-    project = store.get_project(owner, project_id)
-    if not project:
-        raise FileNotFoundError('Owned coding workspace not found.')
-    record = project.get('deploymentReview') or {}
-    if record.get('status') != 'pending-review' or record.get('digest') != digest:
-        raise ValueError('Review the exact current deployment request before approving.')
-    snap = reviewed_snapshot(store, owner, project_id)
-    if snap['digest'] != digest:
-        raise ValueError('Project checkpoint changed. Review the new deployment request.')
-    result = {**record, 'status': 'approved-awaiting-deployer', 'approvedAt': utc_now_iso(),
-              'approvedBy': owner}
-    store.update_project(owner, project_id, {'deploymentReview': result})
-    return result
-
-
-def cancel(store, owner: str, project_id: str, digest: str) -> dict:
+def _request(store, owner, project_id, digest, request_id, statuses):
     project = store.get_project(owner, project_id)
     if not project or project.get('mode') != 'code':
         raise FileNotFoundError('Owned coding workspace not found.')
     record = project.get('deploymentReview') or {}
-    if record.get('digest') != digest or record.get('status') not in ('pending-review', 'approved-awaiting-deployer'):
-        raise ValueError('No matching outstanding deployment request.')
+    if (project.get('busy') or record.get('status') not in statuses or not request_id
+            or record.get('requestId') != request_id or record.get('digest') != digest):
+        raise ValueError('Request changed or unavailable. Review the current checkpoint again.')
+    return record
+
+
+def approve(store, owner, project_id, digest, request_id):
+    record = _request(store, owner, project_id, digest, request_id, ('pending-review',))
+    snap = reviewed_snapshot(store, owner, project_id)
+    if not _matching(record, snap):
+        raise ValueError('Project checkpoint changed. Review the new deployment request.')
+    result = {**record, 'status': 'approved-awaiting-deployer', 'approvedAt': utc_now_iso(),
+              'approvedBy': owner}
+    store.commit_review(owner, project_id, record, result)
+    return {**result, 'files': snap['files']}
+
+
+def cancel(store, owner, project_id, digest, request_id):
+    record = _request(store, owner, project_id, digest, request_id,
+                      ('pending-review', 'approved-awaiting-deployer'))
     result = {**record, 'status': 'cancelled', 'cancelledAt': utc_now_iso()}
-    store.update_project(owner, project_id, {'deploymentReview': result})
+    store.commit_review(owner, project_id, record, result)
     return result
+
+
+def verified_handoff(store, admin, project_id, digest, request_id):
+    """Trusted operator preflight only. Supply a freshly authenticated owner.
+    Recheck every staged byte and current authorization before any publication.
+    """
+    if getattr(admin, 'role', None) != 'admin':
+        raise PermissionError('Current administrator approval required.')
+    owner = admin.id
+    record = _request(store, owner, project_id, digest, request_id, ('approved-awaiting-deployer',))
+    snap = reviewed_snapshot(store, owner, project_id)
+    if not _matching(record, snap) or record.get('approvedBy') != owner or not record.get('approvedAt'):
+        raise ValueError('Deployment approval cannot be verified.')
+    store.commit_review(owner, project_id, record, record)
+    return snap

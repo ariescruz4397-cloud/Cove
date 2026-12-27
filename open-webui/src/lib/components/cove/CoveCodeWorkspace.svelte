@@ -72,30 +72,50 @@
 	let dialogMeta = '';
 	let actionError = '';
 
-    let deploymentAction = false;
-    async function hostDiagnosticsPreference() {
-        if (!current?.id || busy || deploymentAction) return;
-        const id = current.id, enabled = !current.hostDiagnosticsEnabled;
-        if (enabled && !window.confirm('Allow read-only host diagnostics for this project? The selected AI model may read fresh host readings when relevant. No host writes, network or deployment permission is granted.')) return;
-        deploymentAction = true; actionError = '';
-        try {
-            await coveApi('/projects/' + encodeURIComponent(id) + '/host-diagnostics', {method:'PUT', body:{enabled}});
-            if (current?.id === id) await refreshBuild(id);
-        } catch (e) { actionError = extractCoveErrorMessage(e); }
-        finally { deploymentAction = false; }
-    }
-    async function deploymentDecision(action: 'review' | 'approve' | 'cancel') {
-        if (!current?.id || busy || deploymentAction) return;
-        const id = current.id, record = current.deploymentReview;
-        if (action === 'approve' && (!record || !window.confirm('Approve this exact checkpoint for private authenticated LAN deployment by the trusted host deployer? This does not start or expose the app yet.'))) return;
-        deploymentAction = true; actionError = '';
-        try {
-            await coveApi('/projects/' + encodeURIComponent(id) + '/deployment/' + action,
-                {method:'POST', ...(action !== 'review' ? {body:{digest:record.digest}} : {})});
-            if (current?.id === id) await refreshBuild(id);
-        } catch (e) { actionError = extractCoveErrorMessage(e); }
-        finally { deploymentAction = false; }
-    }
+	let deploymentAction = false;
+	let deploymentView: any = null;
+	let reviewError = '';
+	$: canManage = !!current?.id && $user?.role === 'admin';
+	$: if (!canManage || deploymentView?.projectId !== current?.id) deploymentView = null;
+	$: manageLocked = busy || projectOpening || !!deletingProject || deploymentAction;
+	$: releaseStatus = current?.deploymentReview?.status;
+
+	async function hostDiagnosticsPreference() {
+		if (!canManage || manageLocked) return;
+		const id = current.id, enabled = !current.hostDiagnosticsEnabled;
+		if (enabled && !window.confirm('Allow read-only MacNAS diagnostics for this project? Each coding round can share fresh host readings with the selected model until you turn this off. This grants no host writes, network access or deployment.')) return;
+		deploymentAction = true;
+		actionError = '';
+		try {
+			await coveApi('/projects/' + encodeURIComponent(id) + '/host-diagnostics', { method: 'PUT', body: { enabled } });
+			if (current?.id === id) await refreshBuild(id);
+		} catch (e) {
+			if (current?.id === id) actionError = extractCoveErrorMessage(e);
+		} finally { deploymentAction = false; }
+	}
+
+	async function deploymentDecision(action: 'review' | 'approve' | 'cancel') {
+		if (!canManage || manageLocked) return;
+		const id = current.id, record = deploymentView;
+		if (action !== 'review' && (!record || record.projectId !== id || !record.requestId)) return;
+		if (action === 'approve' && (record.status !== 'pending-review' ||
+			!window.confirm('Approve checkpoint ' + record.revision + ' for operator review? A trusted operator must still verify and publish the app.'))) return;
+		deploymentAction = true;
+		actionError = reviewError = '';
+		try {
+			const result = await coveApi('/projects/' + encodeURIComponent(id) + '/deployment/' + action, {
+				method: 'POST', body: action === 'review' ? {} : { digest: record.digest, requestId: record.requestId }
+			});
+			if (current?.id !== id || destroyed) return;
+			if (result.review?.projectId !== id) throw new Error('Reload the project and review it again.');
+			deploymentView = result.review;
+			current = { ...current, deploymentReview: result.review };
+		} catch (e) {
+			if (current?.id !== id) return;
+			if (record) reviewError = extractCoveErrorMessage(e);
+			else actionError = extractCoveErrorMessage(e);
+		} finally { deploymentAction = false; }
+	}
 	let loading = true;
 	let pollTimer: ReturnType<typeof setTimeout> | null = null;
 	let buildRequestVersion = 0;
@@ -661,37 +681,25 @@
 							</div>
 						</div>
 
-                        {#if current?.id && $user?.role === 'admin'}
-                            <div class="composer-note">
-                                <button class="work-btn compact" type="button" disabled={busy || deploymentAction} aria-pressed={!!current.hostDiagnosticsEnabled} on:click={hostDiagnosticsPreference}>
-                                    {current.hostDiagnosticsEnabled ? 'Host diagnostics allowed' : 'Allow read-only host diagnostics'}
-                                </button>
-                                <button class="work-btn compact" type="button" disabled={busy || deploymentAction} on:click={() => deploymentDecision('review')}>Review deployment</button>
-                            </div>
-                            {#if current.deploymentReview}
-                                <div class="callout" role="region" aria-label="Deployment review">
-                                    <strong>{current.deploymentReview.status === 'approved-awaiting-deployer' ? 'Approved — awaiting trusted host deployment' : current.deploymentReview.status === 'cancelled' ? 'Deployment cancelled' : 'Deployment approval required'}</strong>
-                                    <p>{current.deploymentReview.plan.summary}</p>
-                                    <p>Runtime: {current.deploymentReview.plan.runtime} · Private LAN · Authentication required</p>
-                                    <p>Checkpoint: <code>{current.deploymentReview.revision}</code> · {current.deploymentReview.fileCount} files · {current.deploymentReview.bytes} bytes</p>
-                                    <details><summary>Proposed build, startup, health check and evidence</summary>
-                                        {#each current.deploymentReview.plan.build as command}<pre>{command}</pre>{/each}
-                                        <pre>{current.deploymentReview.plan.start}</pre>
-                                        <p>Health path: {current.deploymentReview.plan.healthPath}</p>
-                                        <p>Read-only host diagnostics requested: {current.deploymentReview.plan.hostDiagnostics ? 'Yes' : 'No'}</p>
-                                        <p>Agent-reported evidence (not yet independently verified): {current.deploymentReview.plan.testEvidence}</p>
-                                        <p>Review digest: <code style="overflow-wrap:anywhere">{current.deploymentReview.digest}</code></p>
-                                    </details>
-                                    {#if current.deploymentReview.status === 'pending-review'}
-                                        <button class="work-btn primary" type="button" disabled={busy || deploymentAction} on:click={() => deploymentDecision('approve')}>Approve deployment handoff</button>
-                                    {/if}
-                                    {#if ['pending-review','approved-awaiting-deployer'].includes(current.deploymentReview.status)}
-                                        <button class="work-btn compact" type="button" disabled={busy || deploymentAction} on:click={() => deploymentDecision('cancel')}>Cancel request</button>
-                                    {/if}
-                                    <p>No host command or port is enabled by this approval alone. The trusted host deployer must validate and publish the approved artifact.</p>
-                                </div>
-                            {/if}
-                        {/if}
+						{#if canManage}
+							<div class="project-access">
+								<button class="work-btn compact" type="button" disabled={manageLocked}
+									aria-pressed={!!current.hostDiagnosticsEnabled} on:click={hostDiagnosticsPreference}>
+									{current.hostDiagnosticsEnabled ? 'Turn off host diagnostics' : 'Allow host diagnostics'}
+								</button>
+								<button class="work-btn compact" type="button" disabled={manageLocked}
+									on:click={() => deploymentDecision('review')}>Review deployment</button>
+								{#if releaseStatus === 'approved-awaiting-deployer'}
+									<span>Approved · awaiting operator</span>
+								{:else if releaseStatus === 'stale'}
+									<span>Project changed · review again</span>
+								{:else if releaseStatus === 'pending-review'}
+									<span>Awaiting approval</span>
+								{:else if releaseStatus === 'cancelled'}
+									<span>Request cancelled</span>
+								{/if}
+							</div>
+						{/if}
 						<p class="composer-note">Private MacNAS projects · Verified free routes only</p>
 					</div>
 				</div>
@@ -792,6 +800,51 @@
 			</div>
 		</div>
 	{/if}
+	{#if canManage && deploymentView && current.id === deploymentView.projectId}
+		{@const record = deploymentView}
+		<dialog class="delete-dialog release-dialog" use:openDeleteDialog aria-labelledby="release-title"
+			on:cancel={(e) => { e.preventDefault(); if (!deploymentAction) deploymentView = null; }}>
+			<h2 id="release-title">Deployment review</h2>
+			<p><strong>{current.title}</strong> · Private LAN · Sign-in required</p>
+			{#if reviewError}
+				<p role="alert">{reviewError} Close this window and review again.</p>
+			{:else if record.status === 'pending-review'}
+				<p>Review the proposal below. Approval records this checkpoint for a trusted operator to verify. It does not run commands or publish the app.</p>
+			{:else if record.status === 'approved-awaiting-deployer'}
+				<p role="status">Approved · awaiting operator verification and deployment. The app has not been published by Cove.</p>
+			{:else}
+				<p role="status">Deployment request cancelled.</p>
+			{/if}
+			<strong>Checkpoint {record.revision}</strong>
+			<p>{record.fileCount} files · {record.bytes} bytes · {record.plan.runtime}</p>
+			<details><summary>Review digest and file hashes</summary>
+				<code>{record.digest}</code>
+				{#each (record.files || []) as file}
+					<p>{file.name} · {file.size} bytes<br/><code>{file.sha256}</code></p>
+				{/each}
+			</details>
+			<h3>Agent proposal · unverified</h3>
+			<p>{record.plan.summary}</p>
+			<p>Host readings requested for the app · {record.plan.hostDiagnostics ? 'Yes' : 'No'}<br/>Health check · <code>{record.plan.healthPath}</code></p>
+			{#if record.plan.build.length}
+				<strong>Proposed build steps</strong>
+				{#each record.plan.build as command}<pre>{command}</pre>{/each}
+			{/if}
+			<strong>Proposed startup</strong>
+			<pre>{record.plan.start}</pre>
+			<strong>Agent-reported tests</strong>
+			<pre>{record.plan.testEvidence}</pre>
+			<div class="saved-build-actions">
+				<button type="button" class="work-btn" disabled={deploymentAction} on:click={() => deploymentView = null}>Close</button>
+				{#if !reviewError && ['pending-review','approved-awaiting-deployer'].includes(record.status)}
+					<button type="button" class="work-btn danger" disabled={manageLocked} on:click={() => deploymentDecision('cancel')}>Cancel request</button>
+					{#if record.status === 'pending-review'}
+						<button type="button" class="work-btn primary" disabled={manageLocked} on:click={() => deploymentDecision('approve')}>Approve handoff</button>
+					{/if}
+				{/if}
+			</div>
+		</dialog>
+	{/if}
     {#if deletionTarget}
         <dialog class="delete-dialog" use:openDeleteDialog aria-labelledby="delete-heading" aria-describedby="delete-description" on:cancel={(e) => { e.preventDefault(); if (!deletingProject) deletionTarget = null; }}>
                 <h2 id="delete-heading">Delete project?</h2>
@@ -863,6 +916,15 @@
     .work-btn.danger:hover:not(:disabled) {background:var(--crit-soft);}
     .work-btn.danger.confirm {background:var(--crit);color:var(--surface);border-color:var(--crit);}
     .saved-build-actions {display:flex;align-items:center;gap:6px;flex:none;}
+	.project-access {display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px;margin-top:8px;font-size:12px;}
+	.project-access [aria-pressed=true] {color:var(--accent);}
+	dialog.release-dialog {width:min(600px,calc(100% - 24px));max-height:88dvh;overflow:auto;overflow-wrap:anywhere;font-size:14px;line-height:1.45;}
+	dialog.release-dialog p {margin:6px 0 12px;}
+	.release-dialog h3 {font-weight:650;margin-top:16px;}
+	.release-dialog summary {cursor:pointer;}
+	.release-dialog pre {white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface);padding:10px;border-radius:8px;margin:4px 0 12px;}
+	.release-dialog code {font-size:12px;}
+	.release-dialog .saved-build-actions {flex-wrap:wrap;margin-top:16px;}
     .delete-dialog::backdrop {background:#0009;}
     .delete-dialog {margin:auto;color:inherit;width:min(440px,calc(100% - 40px));background:var(--surface-2);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:0 18px 60px #0007;}
     .delete-dialog h2 {font-weight:650;font-size:20px;margin-bottom:12px;}

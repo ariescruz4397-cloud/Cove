@@ -481,3 +481,26 @@ def test_clean_subprocess_env_strips_secret_variables(monkeypatch, tmp_path):
     assert 'ANTHROPIC_AUTH_TOKEN' not in env
     assert 'OPENROUTER_API_KEY' not in env
     assert env['HOME'] == str(tmp_path) and env['TEMP'] == str(tmp_path)
+
+@pytest.mark.asyncio
+async def test_deployment_actions_use_native_admin_and_same_origin(owui, monkeypatch):
+    monkeypatch.setenv('COVE_ENABLE_HOST_DIAGNOSTICS', '1')
+    headers = {'Origin': 'http://127.0.0.1', 'Sec-Fetch-Site': 'same-origin'}
+    owner = make_user('release_owner', 'admin')
+    p = owui.store.create_project(owner.id, title='Fixture', mode='code', engine='codex', profile='qa')
+    base = '/api/v1/cove/projects/' + p['id']
+    actions = [('PUT', '/host-diagnostics', {'enabled': False}),
+               ('POST', '/deployment/review', {}),
+               ('POST', '/deployment/approve', {'digest': 'a'*64, 'requestId': 'a'*32}),
+               ('POST', '/deployment/cancel', {'digest': 'a'*64, 'requestId': 'a'*32})]
+    for user, expected in [(None,401), (make_user(owner.id, 'user'),401), (make_user('other','admin'),404)]:
+        owui.current['user'] = user
+        for method, route, data in actions:
+            r = await owui.client.request(method, base+route, json=data, headers=headers)
+            assert r.status_code == expected
+    owui.current['user'] = owner
+    for method, route, data in actions:
+        r = await owui.client.request(method, base+route, json=data)
+        assert r.status_code == 403
+    r = await owui.client.put(base+'/host-diagnostics', json={'enabled':False}, headers=headers)
+    assert r.status_code == 200

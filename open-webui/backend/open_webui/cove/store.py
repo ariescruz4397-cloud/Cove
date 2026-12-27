@@ -14,6 +14,7 @@ operation; admins cannot read another user's workspace through these endpoints.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import io
 import json
@@ -166,7 +167,7 @@ class CoveWorkspaceStore:
         if h.get('nonce'):
             cp = self.checkpoint_manifest(owner_id, pid, str(h['rev']))
             handoff = {'nonce': h['nonce'], 'rev': h['rev'], 'reason': h.get('reason') or '', 'exists': cp is not None}
-        review = rec.get('deploymentReview')
+        review = copy.deepcopy(rec.get('deploymentReview'))
         if isinstance(review, dict) and review.get('status') in ('pending-review', 'approved-awaiting-deployer'):
             revision = (rec.get('checkpoints') or [{}])[-1].get('rev')
             if review.get('revision') != revision:
@@ -197,18 +198,43 @@ class CoveWorkspaceStore:
     def update_project(self, owner_id: str, project_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {
             'title', 'entry', 'entryChosen', 'busy', 'pendingPreview', 'handoff',
-            'retryKey', 'profile', 'engine', 'lastJobId', 'hostDiagnosticsEnabled', 'deploymentReview',
+            'retryKey', 'profile', 'engine', 'lastJobId', 'hostDiagnosticsEnabled',
         }
         with self._lock:
             rec = self._get_project_record_locked(owner_id, project_id)
             if rec is None:
                 return None
+            if patch.get('busy') is True:
+                self._invalidate_review(rec)
             for k, v in patch.items():
                 if k in allowed:
                     rec[k] = v
             rec['updated_at'] = utc_now_iso()
             self._save_locked()
         return self.get_project(owner_id, project_id)
+
+    @staticmethod
+    def _invalidate_review(rec):
+        if (rec.get('deploymentReview') or {}).get('status') in ('pending-review', 'approved-awaiting-deployer'):
+            rec['deploymentReview'] = {**rec['deploymentReview'], 'status': 'stale'}
+
+    def commit_review(self, owner_id, project_id, previous, record):
+        """Compare and commit after potentially slow file hashing outside the lock."""
+        with self._lock:
+            rec = self._get_project_record_locked(owner_id, project_id)
+            if not rec or rec.get('mode') != 'code':
+                raise FileNotFoundError('Owned Code workspace not found.')
+            latest = (rec.get('checkpoints') or [{}])[-1].get('rev')
+            if (rec.get('busy') or latest != record['revision']
+                    or rec.get('deploymentReview') != previous):
+                raise ValueError('Project or request changed. Review the latest checkpoint again.')
+            if previous != record:
+                rec['deploymentReview'] = copy.deepcopy(record)
+                try:
+                    self._save_locked()
+                except Exception:
+                    rec['deploymentReview'] = previous
+                    raise
 
     def append_message(self, owner_id: str, project_id: str, message: dict[str, Any]) -> dict[str, Any] | None:
         with self._lock:
@@ -560,6 +586,7 @@ class CoveWorkspaceStore:
         with self._lock:
             rec = self._get_project_record_locked(owner_id, project_id)
             if rec is not None:
+                self._invalidate_review(rec)
                 rec['checkpoints'] = (rec.get('checkpoints') or [])[-39:] + [summary]
                 self._save_locked()
         return {'summary': summary, 'manifest': manifest}

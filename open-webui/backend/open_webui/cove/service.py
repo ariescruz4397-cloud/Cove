@@ -268,15 +268,40 @@ class CoveOrchestrator:
         owned = self.store.get_project(user.id, project_id) if project_id else None
         if host_diagnostics and project_id and (not owned or owned.get('mode') != 'code'):
             raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'Diagnostics require an owned Code workspace.')
-        # Server-owned per-project opt-in; ordinary chat and nonadmins never inherit access.
-        if (owned and owned.get('hostDiagnosticsEnabled') is True and owned.get('mode') == 'code'
-                and mode == 'code' and engine != 'chat' and getattr(user, 'role', None) == 'admin'
-                and diagnostics_permitted()):
-            host_diagnostics = True
 
         route_model = normalize_route_model(model, profile)
         if not route_model:
             raise CoveServiceError(422, 'MODEL_REQUIRED', 'Select an explicit free model or free-only combo before sending.')
+
+        job_kind = 'chat' if mode == 'chat' else 'code'
+
+        # Idempotency pre-check BEFORE creating a new project: a retried create call
+        # without project_id must map to the original operation's project.
+        up_names_hash = sorted(str(u.get('name')) for u in (uploads or []))
+        requested_pid = project_id or None
+        payload_hash = hashlib.sha256(
+            json.dumps(
+                {'engine': engine, 'model': route_model, 'prompt': prompt, 'project_id': requested_pid, 'uploads': up_names_hash},
+                sort_keys=True,
+            ).encode('utf-8')
+        ).hexdigest()
+
+        if operation_id:
+            operation_id = operation_id.strip()[:128]
+            existing_op = self.store.get_operation(operation_id)
+            if existing_op is not None:
+                if existing_op.get('owner_id') != user.id or existing_op.get('kind') != job_kind:
+                    raise CoveServiceError(409, 'OPERATION_CONFLICT', 'Use a fresh operation id.')
+                if existing_op.get('hash') != payload_hash:
+                    raise CoveServiceError(
+                        409,
+                        'OPERATION_CONFLICT',
+                        'operation_id was already submitted with a different prompt or model. Use a fresh operation id.',
+                        {'existingJob': existing_op.get('job_id')},
+                    )
+                dup_pid = existing_op.get('project_id')
+                dup_view = self._live_public(user.id, dup_pid) if dup_pid else None
+                return {'chat': dup_view, 'job': existing_op.get('job_id'), 'duplicate': True, 'operation_id': operation_id}
 
         if mode == 'code' and engine == 'chat':
             raise CoveServiceError(422, 'CODE_ENGINE_REQUIRED', 'Select a coding engine.')
@@ -310,40 +335,21 @@ class CoveOrchestrator:
                     },
                 )
 
-        job_kind = 'chat' if mode == 'chat' else 'code'
-
-        # Idempotency pre-check BEFORE creating a new project: a retried create call
-        # without project_id must map to the original operation's project.
-        up_names_hash = sorted(str(u.get('name')) for u in (uploads or []))
-        requested_pid = project_id or None
-        payload_hash = hashlib.sha256(
-            json.dumps(
-                {'engine': engine, 'model': route_model, 'prompt': prompt, 'project_id': requested_pid, 'uploads': up_names_hash},
-                sort_keys=True,
-            ).encode('utf-8')
-        ).hexdigest()
-
-        if operation_id:
-            operation_id = operation_id.strip()[:128]
-            existing_op = self.store.get_operation(operation_id)
-            if existing_op is not None:
-                if existing_op.get('hash') != payload_hash:
-                    raise CoveServiceError(
-                        409,
-                        'OPERATION_CONFLICT',
-                        'operation_id was already submitted with a different prompt or model. Use a fresh operation id.',
-                        {'existingJob': existing_op.get('job_id')},
-                    )
-                dup_pid = existing_op.get('project_id')
-                dup_view = self._live_public(user.id, dup_pid) if dup_pid else None
-                return {'chat': dup_view, 'job': existing_op.get('job_id'), 'duplicate': True, 'operation_id': operation_id}
-
         # Resolve or create owned project.
         created_new_project = False
         if project_id:
             existing = self.store.get_project(user.id, project_id)
             if existing is None:
                 raise CoveServiceError(404, 'PROJECT_NOT_FOUND', 'Project or conversation not found.')
+            # Authorization can change while awaiting route validation. Only
+            # honor continuing consent if it was on both before and after.
+            if host_diagnostics:
+                self._authorize_diagnostics(user, engine, mode, prompt)
+            elif (owned and owned.get('hostDiagnosticsEnabled') is True
+                  and existing.get('hostDiagnosticsEnabled') is True and existing.get('mode') == 'code'
+                  and mode == 'code' and engine != 'chat' and getattr(user, 'role', None) == 'admin'
+                  and diagnostics_permitted()):
+                host_diagnostics = True
             if retry_key and existing.get('retryKey') != retry_key:
                 raise CoveServiceError(409, 'RETRY_KEY_MISMATCH', 'This attempt has already been resumed. Reload the project.')
             pid = project_id

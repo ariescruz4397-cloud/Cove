@@ -38,7 +38,8 @@ class DiagnosticAPI(unittest.IsolatedAsyncioTestCase):
         app.dependency_overrides[get_verified_user] = lambda: self.user
         app.include_router(router, prefix='/api/v1/cove')
         app.state.cove_orchestrator = self.orch = CoveOrchestrator(self.store,self.adapter,cli_runner=self.runner)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://fixture/api/v1/cove/')
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://fixture/api/v1/cove/',
+            headers={'Origin':'http://fixture','Sec-Fetch-Site':'same-origin'})
         self.addAsyncCleanup(self.client.aclose)
 
     async def post(self, path='code/send', expected=200, **extra):
@@ -126,20 +127,87 @@ class DiagnosticAPI(unittest.IsolatedAsyncioTestCase):
         (workspace/'app.py').write_text('never execute this')
         self.store.save_checkpoint(self.user.id,pid)
         self.user.role='user'
-        r=await self.client.post(f'projects/{pid}/deployment/review')
+        r=await self.client.post(f'projects/{pid}/deployment/review',json={})
         self.assertEqual(r.status_code,403)
         self.user.role='admin'
-        r=await self.client.post(f'projects/{pid}/deployment/review')
+        r=await self.client.post(f'projects/{pid}/deployment/review',json={})
         self.assertEqual(r.status_code,200,r.text)
         rec=r.json()['review']
         self.assertEqual(rec['status'],'pending-review')
+        self.assertEqual(len(rec['files']),2)
+        decision={'digest':rec['digest'],'requestId':rec['requestId']}
+        for data in (dict(decision,digest='0'*64),dict(decision,requestId='0'*32),dict(decision,approvedBy='fake')):
+            r=await self.client.post(f'projects/{pid}/deployment/approve',json=data)
+            self.assertEqual(r.status_code,422)
+        for headers in [{'Sec-Fetch-Site':'same-site'},{'Sec-Fetch-Site':'cross-site'},{'Origin':'null'}]:
+            r=await self.client.post(f'projects/{pid}/deployment/approve',json=decision,headers=headers)
+            self.assertEqual(r.status_code,403)
         r=await self.client.post(f'projects/{pid}/deployment/approve',json={'digest':'wrong'})
         self.assertEqual(r.status_code,422)
-        r=await self.client.post(f'projects/{pid}/deployment/approve',json={'digest':rec['digest']})
+        r=await self.client.post(f'projects/{pid}/deployment/approve',json={'digest':rec['digest'],'requestId':rec['requestId']})
         self.assertEqual(r.status_code,200,r.text)
         self.assertEqual(r.json()['review']['status'],'approved-awaiting-deployer')
         self.adapter.validate_route.assert_not_called()
         self.runner.run_engine_job.assert_not_called()
+        self.user.role='user'
+        r=await self.client.post(f'projects/{pid}/deployment/cancel',json=decision)
+        self.assertEqual(r.status_code,403)
+        self.user.role='admin'
         self.user.id='other'
-        r=await self.client.post(f'projects/{pid}/deployment/cancel',json={'digest':rec['digest']})
+        r=await self.client.post(f'projects/{pid}/deployment/cancel',json={'digest':rec['digest'],'requestId':rec['requestId']})
         self.assertEqual(r.status_code,404)
+
+    async def test_scoped_preference_role_retry_idempotency_and_revocation(self):
+        pid=await self.post(text='Build dashboard', operationId='fixture-op')
+        run=self.runner.run_engine_job
+        self.assertEqual(await self.post(text='Build dashboard', operationId='fixture-op'),pid)
+        self.assertEqual(run.await_count,1)
+        url=f'projects/{pid}/host-diagnostics'
+        for body in ({'enabled':'true'},{'enabled':1},{'enabled':True,'role':'admin'}):
+            self.assertEqual((await self.client.put(url,json=body)).status_code,422)
+        self.assertEqual((await self.client.put(url,json={'enabled':True})).status_code,200)
+        for path in ('code/send', 'code/retry'):
+            denied = await self.client.post(path, json={'id':pid,'text':'server status','engine':'codex'},
+                                            headers={'Sec-Fetch-Site':'same-site'})
+            self.assertEqual(denied.status_code,403)
+        self.assertEqual(run.await_count,1)
+        await self.post('code/retry',id=pid)
+        self.assertTrue(run.call_args.kwargs['host_diagnostics'])
+        self.assertIn('cove-deploy.json',run.call_args.kwargs['prompt'])
+        self.user.role='user'
+        await self.post(id=pid,text='Server status',hostDiagnosticsEnabled=True)
+        self.assertNotIn('host_diagnostics',run.call_args.kwargs)
+        self.user.role='admin'
+        os.environ['COVE_ENABLE_HOST_DIAGNOSTICS']='0'
+        await self.post(id=pid,text='Server status')
+        self.assertNotIn('host_diagnostics',run.call_args.kwargs)
+        self.assertEqual((await self.client.put(url,json={'enabled':True})).status_code,422)
+        os.environ['COVE_ENABLE_HOST_DIAGNOSTICS']='1'
+        async def revoke(*args):
+            self.assertEqual((await self.client.put(url,json={'enabled':False})).status_code,200)
+            return {'ok':True}
+        self.adapter.validate_route.side_effect=revoke
+        await self.post(id=pid,text='Server status')
+        self.assertNotIn('host_diagnostics',run.call_args.kwargs)
+
+    async def test_project_mutations_require_owned_idle_code_and_same_origin(self):
+        p=self.store.create_project(self.user.id,title='Owned',mode='code',engine='codex',profile='qa')
+        chat=self.store.create_project(self.user.id,title='Chat',mode='chat',engine='chat',profile='qa')
+        async def expect(pid,status,headers=None):
+            for path,method,payload in [('host-diagnostics','PUT',{'enabled':True}),
+                                        ('deployment/review','POST',{}),
+                                        ('deployment/approve','POST',{'requestId':'a'*32,'digest':'a'*64}),
+                                        ('deployment/cancel','POST',{'requestId':'a'*32,'digest':'a'*64})]:
+                res=await self.client.request(method,f'projects/{pid}/{path}',json=payload,headers=headers)
+                self.assertEqual(res.status_code,status)
+        pid=p['id']
+        await expect(chat['id'],404)
+        await expect(pid,403,{'Sec-Fetch-Site':'cross-site'})
+        await expect(pid,403,{'Content-Type':'text/plain'})
+        self.orch._project_busy[pid]='active'
+        await expect(pid,409)
+        self.orch._project_busy.clear()
+        self.store.update_project(self.user.id,pid,{'busy':True})
+        await expect(pid,409)
+        self.user.id='other'
+        await expect(pid,404)

@@ -8,6 +8,7 @@ bearer tokens are held only by ``FccPrivateAdapter`` and never sent to browsers.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 import time
@@ -16,14 +17,14 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse, RedirectResponse, StreamingResponse
-from pydantic import BaseModel, StrictBool
+from pydantic import BaseModel, StrictBool, Field
 
 from open_webui.cove.adapter import FccAdapterError, FccPrivateAdapter
 from open_webui.cove.config import COVE_ENGINES, ENGINE_LABELS, cove_data_root, cove_sandbox_timeout
 from open_webui.cove.paths import clean_relative_path, confined_path
 from open_webui.cove.service import CoveOrchestrator, CoveServiceError, static_preview_check
 from open_webui.cove.store import CoveWorkspaceStore
-from open_webui.cove.host_diagnostics import permitted as diagnostics_permitted
+from open_webui.cove.host_diagnostics import permitted as diagnostics_permitted, requested as diagnostics_requested
 from open_webui.cove.deploy_requests import review as deployment_review, approve as deployment_approve, cancel as deployment_cancel
 from open_webui.utils.auth import get_admin_user, get_verified_user
 
@@ -537,10 +538,14 @@ async def send_chat(
 
 @router.post('/code/send', dependencies=[Depends(_reserve_submission)])
 async def send_code(
+    request: Request,
     body: JobSendBody,
     user=Depends(get_verified_user),
     orch: CoveOrchestrator = Depends(get_cove_orchestrator),
 ):
+    project = orch.store.get_project(user.id, body.id) if body.id else None
+    if diagnostics_requested(body.text) or (project or {}).get('hostDiagnosticsEnabled'):
+        _project_mutation(request)
     op = body.operation_id or body.operationId
     return await _call(
         orch.submit_job(
@@ -593,6 +598,10 @@ async def retry_job(
         raise HTTPException(status_code=404, detail={'code': 'PROJECT_NOT_FOUND', 'message': 'Project not found.'})
     if request.url.path.endswith('/chat/retry') and proj.get('mode') == 'code':
         raise HTTPException(409, detail={'code': 'RETRY_MODE_MISMATCH', 'message': 'Retry this workspace from Code.'})
+    last_user = next((m.get('text') for m in reversed(proj.get('messages') or [])
+                      if m.get('role') == 'user'), '') or ''
+    if proj.get('mode') == 'code' and (proj.get('hostDiagnosticsEnabled') or diagnostics_requested(last_user)):
+        _project_mutation(request)
     if body.retryKey is not None and body.retryKey != proj.get('retryKey'):
         raise HTTPException(
             status_code=409,
@@ -687,12 +696,26 @@ async def delete_code_project(
 
 # ----- Explicit project capability and managed deployment review -----
 
-class HostDiagnosticsPreference(BaseModel):
+def _project_mutation(request: Request):
+    # Browser-provided fetch metadata survives the private HTTPS reverse proxy.
+    # Reject cross-site, same-site sibling ports, opaque previews and simple forms.
+    if (request.headers.get('sec-fetch-site') != 'same-origin'
+            or request.headers.get('origin') in (None, '', 'null')
+            or request.headers.get('content-type', '').split(';')[0].strip().lower() != 'application/json'):
+        raise HTTPException(403, 'Use the signed-in Cove workspace on this origin.')
+
+
+class ProjectMutation(BaseModel):
+    model_config = {'extra': 'forbid'}
+
+
+class HostDiagnosticsPreference(ProjectMutation):
     enabled: StrictBool
 
 
-class DeploymentDecision(BaseModel):
-    digest: str
+class DeploymentDecision(ProjectMutation):
+    digest: str = Field(pattern=r'^[a-f0-9]{64}$')
+    requestId: str = Field(pattern=r'^[a-f0-9]{32}$')
 
 
 def _owned_idle_code(orch, user, project_id):
@@ -706,7 +729,7 @@ def _owned_idle_code(orch, user, project_id):
     return project
 
 
-@router.put('/projects/{project_id}/host-diagnostics')
+@router.put('/projects/{project_id}/host-diagnostics', dependencies=[Depends(_project_mutation)])
 async def set_host_diagnostics(project_id: str, body: HostDiagnosticsPreference,
                                user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
@@ -715,31 +738,37 @@ async def set_host_diagnostics(project_id: str, body: HostDiagnosticsPreference,
     return {'chat': orch.store.update_project(user.id, project_id, {'hostDiagnosticsEnabled': body.enabled})}
 
 
-@router.post('/projects/{project_id}/deployment/review')
-async def review_deployment(project_id: str, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+@router.post('/projects/{project_id}/deployment/review', dependencies=[Depends(_project_mutation)])
+async def review_deployment(project_id: str, body: ProjectMutation, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
     try:
-        return {'review': deployment_review(orch.store, user.id, project_id)}
+        return {'review': await asyncio.to_thread(deployment_review, orch.store, user.id, project_id)}
+    except OSError:
+        raise HTTPException(409, 'Unable to verify this saved checkpoint. Save and review again.') from None
     except Exception as exc:
         _raise(exc)
 
 
-@router.post('/projects/{project_id}/deployment/approve')
+@router.post('/projects/{project_id}/deployment/approve', dependencies=[Depends(_project_mutation)])
 async def approve_deployment(project_id: str, body: DeploymentDecision,
                              user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
     try:
-        return {'review': deployment_approve(orch.store, user.id, project_id, body.digest)}
+        return {'review': await asyncio.to_thread(deployment_approve, orch.store, user.id, project_id, body.digest, body.requestId)}
+    except OSError:
+        raise HTTPException(409, 'Unable to verify this saved checkpoint. Save and review again.') from None
     except Exception as exc:
         _raise(exc)
 
 
-@router.post('/projects/{project_id}/deployment/cancel')
+@router.post('/projects/{project_id}/deployment/cancel', dependencies=[Depends(_project_mutation)])
 async def cancel_deployment(project_id: str, body: DeploymentDecision,
                             user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
     try:
-        return {'review': deployment_cancel(orch.store, user.id, project_id, body.digest)}
+        return {'review': deployment_cancel(orch.store, user.id, project_id, body.digest, body.requestId)}
+    except OSError:
+        raise HTTPException(409, 'Unable to verify this saved checkpoint. Save and review again.') from None
     except Exception as exc:
         _raise(exc)
 
