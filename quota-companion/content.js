@@ -5,29 +5,36 @@ document.documentElement.dataset.coveQuotaCompanion='1';
 const el=(t,s,c)=>{const e=document.createElement(t);if(s)e.textContent=s;if(c)e.className=c;return e;};
 const format=x=>Number(x).toLocaleString(undefined,{maximumFractionDigits:2});
 let scheduled=false, panel=null, paintVersion=0;
+const onQuotas=()=>location.pathname==='/cove/quotas';
 function mount(){
  const path=location.pathname;
- if(path!=='/cove/quotas'){panel?.remove();panel=null;return;}
+ if(!onQuotas()){panel?.remove();panel=null;return;}
  const root=document.querySelector('#cove-main');if(!root)return;
- if(panel?.isConnected&&panel.dataset.path===path)return;
+ const target=root.querySelector('#cove-quota-companion-slot') || root;
+ if(panel?.isConnected&&panel.dataset.path===path){
+  if(panel.parentElement!==target)target.append(panel);
+  return;
+ }
  panel?.remove();panel=el('section','','card cqc-panel');panel.dataset.path=path;
  const head=el('div','','cqc-head');head.append(el('h2','Cove Quota Companion'),el('span','Installed · read-only','cqc-tag'));
- const settings=el('button','Configure quota dashboards','btn quiet');settings.type='button';settings.onclick=ev=>{if(ev.isTrusted)void chrome.runtime.sendMessage({op:'options'});};
+ const settings=el('button','Configure quota dashboards','btn quiet');settings.type='button';settings.onclick=ev=>{if(ev.isTrusted&&onQuotas())void chrome.runtime.sendMessage({op:'options'});};
  head.append(settings);panel.append(head,el('p','Data stays in this browser. Google 1-day peak readings are not live remaining balances; Cloudflare has a daily usage meter.'));
- const body=el('div');panel.append(body);(root.querySelector('#cove-quota-companion-slot') || root).append(panel);
+ const body=el('div');panel.append(body);target.append(panel);
  async function paint(){
+ if(!onQuotas()||!body.isConnected)return;
  const version=++paintVersion;
  const [s,catalog]=await Promise.all([
   chrome.runtime.sendMessage({op:'state'}).catch(()=>null),
   C.fetchApprovedCatalog(location.origin)
  ]);
- if(version!==paintVersion||!body.isConnected)return;body.replaceChildren();
- if(!s||!Array.isArray(s.accounts)||!s.accounts.length){body.append(el('p','No mapped dashboards. Configure the Google project or Cloudflare account that owns your API key.'));return;}
+ if(version!==paintVersion||!body.isConnected||!onQuotas())return;body.replaceChildren();
+ if(!s||!Array.isArray(s.accounts)){body.append(el('p','Companion unavailable. Reload the Cove Quotas page and check the extension’s site access.'));return;}
+ if(!s.accounts.length){body.append(el('p','No mapped dashboards. Configure the Google project or Cloudflare account that owns your API key.'));return;}
  if(!catalog){body.append(el('p','Approved models unavailable. Sign in to Cove or refresh this page; no unverified quota rows are shown.'));return;}
  const accounts=s.accounts.filter(a=>catalog.providers.has(a.provider));
  if(!accounts.length){body.append(el('p','No mapped dashboards for currently approved models.'));return;}
  for(const a of accounts){const card=el('article','','cqc-account');const row=el('div','','cqc-head');row.append(el('strong',a.label+' · '+(a.provider==='google'?'Google AI Studio':'Cloudflare Workers AI')));
- const refresh=el('button','Refresh now','btn quiet');refresh.type='button';refresh.onclick=async ev=>{if(!ev.isTrusted)return;refresh.disabled=true;refresh.textContent='Reading…';await chrome.runtime.sendMessage({op:'refresh',id:a.id}).catch(()=>{});await paint();};row.append(refresh);card.append(row);
+ const refresh=el('button','Refresh now','btn quiet');refresh.type='button';refresh.onclick=async ev=>{if(!ev.isTrusted||!onQuotas())return;refresh.disabled=true;refresh.textContent='Reading…';await chrome.runtime.sendMessage({op:'refresh',id:a.id}).catch(()=>{});await paint();};row.append(refresh);card.append(row);
  card.append(el('small',a.paused?'Paused · '+a.error:a.auto?'Refresh every 10 minutes':'Manual refresh'));
  const snap=a.snapshot;
  if(!snap||!Number.isFinite(snap.at)){card.append(el('p','No verified reading yet.'));body.append(card);continue;}
@@ -52,6 +59,7 @@ function schedule(){if(!scheduled){scheduled=true;requestAnimationFrame(()=>{sch
 new MutationObserver(schedule).observe(document.documentElement,{childList:true,subtree:true});
 chrome.storage.onChanged.addListener((changes,area)=>{if(area==='local'&&changes.coveQuotaCompanionV1)panel?.dispatchEvent(new Event('cqc-refresh'));});
 window.addEventListener('popstate',schedule);
+window.navigation?.addEventListener('currententrychange',schedule);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)panel?.dispatchEvent(new Event('cqc-refresh'));});
 setInterval(()=>{if(!document.hidden&&location.pathname==='/cove/quotas')panel?.dispatchEvent(new Event('cqc-refresh'));},60000);
 schedule();

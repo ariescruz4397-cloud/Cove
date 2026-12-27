@@ -45,7 +45,19 @@ function parseCloudflare(text){
  const m=norm(text).match(/^Neurons used today:\s*((?:\d[\d,]*)(?:\.\d+)?\s*[kKmM]?)\s*\/\s*((?:\d[\d,]*)(?:\.\d+)?\s*[kKmM]?)$/i);
  if(!m)return null;const p=parsePair(m[1]+' / '+m[2]);if(!p||p.limit!==10000)return null;return {...p,remaining:Math.max(0,p.limit-p.used)};
 }
-function permitted(sender){try{const u=new URL(sender.url);return sender.frameId===0&&isCoveOrigin(u.origin)&&(u.pathname==='/cove/quotas'||u.pathname==='/cove/routing')}catch{return false;}}
+function permitted(sender){
+ try{
+  if(sender.frameId!==0)return false;
+  const documentURL=new URL(sender.url);
+  if(!isCoveOrigin(documentURL.origin)||
+     (sender.origin!==undefined&&sender.origin!==documentURL.origin))return false;
+  // Chrome keeps sender.url at initial load across pushState. Only trust the
+  // browser's current top-level tab on that exact origin, never message data.
+  const current=sender.tab===undefined?documentURL:new URL(sender.tab.url);
+  return current.origin===documentURL.origin&&
+   (current.pathname==='/cove/quotas'||current.pathname==='/cove/routing');
+ }catch{return false;}
+}
 /* Match only exact provider model IDs from the active Cove free catalog.
    Route prefixes on guarded relays are not part of the provider model ID. */
 const modelKey=s=>norm(s).toLowerCase().replace(/[\s-]+/g,'-');

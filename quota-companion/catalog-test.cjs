@@ -19,6 +19,17 @@ assert.deepEqual(approvedGoogleRows(rows,approvedCatalog({freeOnly:true,models:[
  const trusted=['http://127.0.0.1:4174','http://127.0.0.1:4274','https://192.168.100.92:8445'];
  assert.deepEqual([...ORIGINS],trusted);
  for(const origin of trusted){expected=origin;assert.equal(isCoveOrigin(origin),true);assert.equal((await fetchApprovedCatalog(origin,fake)).google.size,2);assert.equal(permitted({url:origin+'/cove/quotas',frameId:0}),true);assert.equal(permitted({url:origin+'/cove/routing',frameId:0}),true);assert.equal(permitted({url:origin+'/cove/quotas',frameId:1}),false);assert.equal(permitted({url:origin+'/api/v1/cove/routing',frameId:0}),false);}
+ // A browser-supplied current tab can update only the path, never the origin.
+ for(const origin of trusted){
+  const page={url:origin+'/',origin,frameId:0,tab:{url:origin+'/cove/quotas?view=all'}};
+  assert.equal(permitted(page),true);
+  assert.equal(permitted({...page,url:origin+'/cove/quotas',tab:{url:origin+'/other'}}),false);
+  assert.equal(permitted({...page,origin:'null'}),false);
+  assert.equal(permitted({...page,frameId:1}),false);
+  assert.equal(permitted({...page,url:'https://192.168.100.92:8443/'}),false);
+  for(const url of [undefined,'about:blank',origin+'/cove/quotas-other',origin+'/cove/quotas/',...trusted.filter(o=>o!==origin).map(o=>o+'/cove/quotas')])
+   assert.equal(permitted({...page,tab:{url}}),false);
+ }
  const refused=['http://192.168.100.92:8445','https://192.168.100.92:8443','https://192.168.100.92:8444','https://192.168.100.92','https://192.168.100.205:8445','https://192.168.100.92.evil.test:8445','http://127.0.0.1:4275','https://127.0.0.1:4274','http://localhost:4274','https://example.com'];
  const before=calls;for(const origin of refused){assert.equal(isCoveOrigin(origin),false);assert.equal(await fetchApprovedCatalog(origin,fake),null);assert.equal(permitted({url:origin+'/cove/quotas',frameId:0}),false);}assert.equal(calls,before);
  assert.equal(await fetchApprovedCatalog(trusted[2],async()=>{throw Error('bad TLS or network');}),null);

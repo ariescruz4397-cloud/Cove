@@ -1,1 +1,9 @@
-.cqc-panel{display:grid;gap:10px;margin-bottom:14px}.cqc-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.cqc-head h2{margin:0}.cqc-tag{font-size:12px;color:#6b9d77}.cqc-account{border:1px solid #8885;border-radius:8px;padding:12px;margin:12px 0;display:grid;gap:8px}.cqc-account table{width:100%;border-collapse:collapse}.cqc-account td,.cqc-account th{padding:7px;text-align:left;border-bottom:1px solid #8883}.cqc-account progress{width:100%}.cqc-panel small{display:block;opacity:.8}
+:where(html[data-cove-quota-companion="1"]) .cqc-panel{display:grid;gap:10px;margin-bottom:14px}
+:where(html[data-cove-quota-companion="1"]) .cqc-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+:where(html[data-cove-quota-companion="1"]) .cqc-head h2{margin:0}
+:where(html[data-cove-quota-companion="1"]) .cqc-tag{font-size:12px;color:#6b9d77}
+:where(html[data-cove-quota-companion="1"]) .cqc-account{border:1px solid #8885;border-radius:8px;padding:12px;margin:12px 0;display:grid;gap:8px}
+:where(html[data-cove-quota-companion="1"]) .cqc-account table{width:100%;border-collapse:collapse}
+:where(html[data-cove-quota-companion="1"]) .cqc-account :is(td,th){padding:7px;text-align:left;border-bottom:1px solid #8883}
+:where(html[data-cove-quota-companion="1"]) .cqc-account progress{width:100%}
+:where(html[data-cove-quota-companion="1"]) .cqc-panel small{display:block;opacity:.8}
