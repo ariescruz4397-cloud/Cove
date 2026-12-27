@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Cove Quota Companion",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "Read-only, opt-in Google AI Studio and Cloudflare quota dashboard snapshots for private Cove.",
   "permissions": [
     "storage",
@@ -26,7 +26,8 @@
   "content_scripts": [
     {
       "matches": [
-        "http://127.0.0.1/*"
+        "http://127.0.0.1/*",
+        "https://192.168.100.92/*"
       ],
       "js": [
         "core.js", "content.js"

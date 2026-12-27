@@ -1,9 +1,9 @@
 (()=>{
-if(window.top!==window||!['http://127.0.0.1:4174','http://127.0.0.1:4274'].includes(location.origin))return;
+const C=globalThis.CoveQuotaCore;
+if(window.top!==window||!C||!C.isCoveOrigin(location.origin))return;
 document.documentElement.dataset.coveQuotaCompanion='1';
 const el=(t,s,c)=>{const e=document.createElement(t);if(s)e.textContent=s;if(c)e.className=c;return e;};
 const format=x=>Number(x).toLocaleString(undefined,{maximumFractionDigits:2});
-const C=CoveQuotaCore;
 let scheduled=false, panel=null, paintVersion=0;
 function mount(){
  const path=location.pathname;

@@ -1,6 +1,8 @@
 (function(){
 'use strict';
-const ORIGINS=new Set(['http://127.0.0.1:4174','http://127.0.0.1:4274']);
+// Chrome match patterns cannot restrict port; enforce exact trusted origins here.
+const ORIGINS=new Set(['http://127.0.0.1:4174','http://127.0.0.1:4274','https://192.168.100.92:8445']);
+const isCoveOrigin=origin=>typeof origin==='string'&&ORIGINS.has(origin);
 const HOSTS={google:'https://aistudio.google.com/*',cloudflare:'https://dash.cloudflare.com/*'};
 const norm=s=>String(s??'').replace(/\s+/g,' ').trim();
 function config(input){
@@ -43,7 +45,7 @@ function parseCloudflare(text){
  const m=norm(text).match(/^Neurons used today:\s*((?:\d[\d,]*)(?:\.\d+)?\s*[kKmM]?)\s*\/\s*((?:\d[\d,]*)(?:\.\d+)?\s*[kKmM]?)$/i);
  if(!m)return null;const p=parsePair(m[1]+' / '+m[2]);if(!p||p.limit!==10000)return null;return {...p,remaining:Math.max(0,p.limit-p.used)};
 }
-function permitted(sender){try{const u=new URL(sender.url);return sender.frameId===0&&ORIGINS.has(u.origin)&&(u.pathname==='/cove/quotas'||u.pathname==='/cove/routing')}catch{return false;}}
+function permitted(sender){try{const u=new URL(sender.url);return sender.frameId===0&&isCoveOrigin(u.origin)&&(u.pathname==='/cove/quotas'||u.pathname==='/cove/routing')}catch{return false;}}
 /* Match only exact provider model IDs from the active Cove free catalog.
    Route prefixes on guarded relays are not part of the provider model ID. */
 const modelKey=s=>norm(s).toLowerCase().replace(/[\s-]+/g,'-');
@@ -65,7 +67,7 @@ function approvedGoogleRows(rows,catalog){
 }
 async function fetchApprovedCatalog(origin,fetcher=globalThis.fetch){
  // Same-origin browser session only: no reading, storing or forwarding auth tokens or cookies.
- if(!ORIGINS.has(origin))return null;
+ if(!isCoveOrigin(origin))return null;
  try{
   const response=await fetcher(origin+'/api/v1/cove/routing',{
    method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',
@@ -74,5 +76,5 @@ async function fetchApprovedCatalog(origin,fetcher=globalThis.fetch){
   return response.ok?approvedCatalog(await response.json()):null;
  }catch{return null;}
 }
-const api={ORIGINS,HOSTS,config,parsePair,parseGoogle,parseCloudflare,permitted,approvedCatalog,approvedGoogleRows,fetchApprovedCatalog};globalThis.CoveQuotaCore=api;if(typeof module!=='undefined')module.exports=api;
+const api={ORIGINS,isCoveOrigin,HOSTS,config,parsePair,parseGoogle,parseCloudflare,permitted,approvedCatalog,approvedGoogleRows,fetchApprovedCatalog};globalThis.CoveQuotaCore=api;if(typeof module!=='undefined')module.exports=api;
 })();
