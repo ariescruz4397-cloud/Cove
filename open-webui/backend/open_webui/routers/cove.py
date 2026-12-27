@@ -581,6 +581,7 @@ class RetryBody(BaseModel):
 @router.post('/chat/retry', dependencies=[Depends(_reserve_submission)])
 @router.post('/code/retry', dependencies=[Depends(_reserve_submission)])
 async def retry_job(
+    request: Request,
     body: RetryBody,
     user=Depends(get_verified_user),
     orch: CoveOrchestrator = Depends(get_cove_orchestrator),
@@ -588,6 +589,8 @@ async def retry_job(
     proj = orch.store.get_project(user.id, body.id)
     if proj is None:
         raise HTTPException(status_code=404, detail={'code': 'PROJECT_NOT_FOUND', 'message': 'Project not found.'})
+    if request.url.path.endswith('/chat/retry') and proj.get('mode') == 'code':
+        raise HTTPException(409, detail={'code': 'RETRY_MODE_MISMATCH', 'message': 'Retry this workspace from Code.'})
     if body.retryKey is not None and body.retryKey != proj.get('retryKey'):
         raise HTTPException(
             status_code=409,

@@ -22,6 +22,7 @@ Security boundaries:
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import hashlib
 import inspect
 import json
@@ -62,7 +63,7 @@ try:
         SANDBOX_INIT_SOURCE,
     )
     from .gateway_broker import ScopedGatewayBroker
-    from .host_diagnostics import prepare_bindings, PROMPT_INSTRUCTIONS
+    from .host_diagnostics import collect, prepare_bindings, PROMPT_INSTRUCTIONS
 except ImportError:
     from cli_spec import (  # type: ignore
         PINNED_VERSIONS,
@@ -93,7 +94,7 @@ except ImportError:
         SANDBOX_INIT_SOURCE,
     )
     from gateway_broker import ScopedGatewayBroker  # type: ignore
-    from host_diagnostics import prepare_bindings, PROMPT_INSTRUCTIONS  # type: ignore
+    from host_diagnostics import collect, prepare_bindings, PROMPT_INSTRUCTIONS  # type: ignore
 
 PACKAGE_EXPECTATIONS = {
     "claude": {
@@ -602,9 +603,8 @@ class OfficialCliEngineRunner:
                     f"Original task:\n{prompt}"
                 )
 
-            diagnostics_binds = []
-            if host_diagnostics and not is_fixture:
-                diagnostics_binds = await asyncio.to_thread(prepare_bindings, round_dir)
+            diagnostics = host_diagnostics is True and not is_fixture
+            if diagnostics:
                 round_prompt = PROMPT_INSTRUCTIONS + '\n\n' + round_prompt
 
             # Choose effective --model arg: route_model must be acceptable as Cove model ID.
@@ -628,15 +628,6 @@ class OfficialCliEngineRunner:
                 timeout_seconds=timeout_seconds,
                 spec_path=spec_path,
             )
-            bwrap_argv = build_bwrap_argv(
-                stage_dir=stage_dir,
-                spec_path=spec_path,
-                cli_dir=m_spec["cliDir"],
-                unix_sock_path=sock_path,
-                run_dir=round_dir,
-                extra_ro_binds=diagnostics_binds,
-            )
-
             if publish_cb:
                 publish_cb({
                     "type": "cli_round_start",
@@ -647,7 +638,7 @@ class OfficialCliEngineRunner:
                     "fixture": is_fixture,
                 })
 
-            broker.start()
+            private_dir = None
             proc = None
             stdout_lines: list[dict[str, Any]] = []
             stderr_tail = ""
@@ -668,6 +659,27 @@ class OfficialCliEngineRunner:
                 return b"".join(chunks)[-32000:]
 
             try:
+                diagnostics_binds = []
+                if diagnostics:
+                    stopped = is_stop_requested or (lambda: False)
+                    readings = await collect(stopped)
+                    if stopped():
+                        return {"ok": False, "stopped": True, "handoffs": handoffs}
+                    if "commands" not in readings:
+                        return {"ok": False, "error": {"code": "HOST_DIAGNOSTICS_DISABLED",
+                                "message": "Host diagnostics are unavailable.", "failure_kind": "eligibility"},
+                                "handoffs": handoffs}
+                    private_dir = tempfile.TemporaryDirectory(prefix="metrics-", dir=round_dir)
+                    diagnostics_binds = prepare_bindings(Path(private_dir.name), readings)
+                bwrap_argv = build_bwrap_argv(
+                    stage_dir=stage_dir,
+                    spec_path=spec_path,
+                    cli_dir=m_spec["cliDir"],
+                    unix_sock_path=sock_path,
+                    run_dir=round_dir,
+                    extra_ro_binds=diagnostics_binds,
+                )
+                broker.start()
                 proc = await asyncio.create_subprocess_exec(
                     *bwrap_argv,
                     stdin=asyncio.subprocess.PIPE,
@@ -725,18 +737,22 @@ class OfficialCliEngineRunner:
                     "failure_kind": "internal",
                 }
             finally:
-                broker.stop()
-                if register_proc:
-                    register_proc(None)
-                if proc is not None and proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3.0)
-                    except Exception:
-                        pass
+                try:
+                    broker.stop()
+                    if register_proc:
+                        register_proc(None)
+                    if proc is not None and proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=3.0)
+                        except Exception:
+                            pass
+                finally:
+                    if private_dir is not None:
+                        private_dir.cleanup()
 
             # Always collect workspace outputs back before checkpointing or next round.
             collected = collect_workspace_files(stage_dir, ws_dir, stage_info["stagedSet"])

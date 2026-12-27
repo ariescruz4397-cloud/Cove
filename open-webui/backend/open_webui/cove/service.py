@@ -20,7 +20,7 @@ from .config import COVE_ENGINES, cove_data_root, cove_sandbox_timeout, cove_wor
 from .paths import validate_id, confined_path
 from .sandbox import clean_subprocess_env
 from .cli_runner import OfficialCliEngineRunner
-from .host_diagnostics import requested as diagnostics_requested, enabled as diagnostics_enabled
+from .host_diagnostics import requested as diagnostics_requested, permitted as diagnostics_permitted
 from .store import CoveWorkspaceStore, DuplicateOperationError, utc_now_iso
 
 WORKER_SCRIPT = Path(__file__).resolve().parent / 'worker.py'
@@ -228,6 +228,17 @@ class CoveOrchestrator:
         history.append({'role': 'user', 'content': prompt_text})
         return history
 
+    @staticmethod
+    def _authorize_diagnostics(user, engine, mode, prompt):
+        host_diagnostics = diagnostics_requested(prompt)
+        if host_diagnostics:
+            if getattr(user, 'role', None) != 'admin' or engine == 'chat' or mode != 'code':
+                raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'MacNAS diagnostics require an authenticated administrator coding job.')
+            if not diagnostics_permitted():
+                raise CoveServiceError(422, 'HOST_DIAGNOSTICS_DISABLED', 'MacNAS diagnostics are not enabled on this host.')
+
+        return host_diagnostics
+
     async def submit_job(
         self,
         user,
@@ -251,12 +262,12 @@ class CoveOrchestrator:
         if len(prompt) > 200_000:
             raise CoveServiceError(422, 'PROMPT_TOO_LARGE', 'Message exceeds the 200,000 character limit.')
 
-        host_diagnostics = diagnostics_requested(prompt)
-        if host_diagnostics:
-            if getattr(user, 'role', None) != 'admin' or engine == 'chat' or mode == 'chat':
-                raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'MacNAS diagnostics require an authenticated administrator coding job.')
-            if not diagnostics_enabled():
-                raise CoveServiceError(422, 'HOST_DIAGNOSTICS_DISABLED', 'MacNAS diagnostics are not enabled on this host.')
+        mode = mode or ('chat' if engine == 'chat' else 'code')
+        host_diagnostics = self._authorize_diagnostics(user, engine, mode, prompt)
+        if host_diagnostics and project_id:
+            owned = self.store.get_project(user.id, project_id)
+            if not owned or owned.get('mode') != 'code':
+                raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'Diagnostics require an owned Code workspace.')
 
         route_model = normalize_route_model(model, profile)
         if not route_model:
@@ -294,7 +305,6 @@ class CoveOrchestrator:
                     },
                 )
 
-        mode = mode or ('chat' if engine == 'chat' else 'code')
         job_kind = 'chat' if mode == 'chat' else 'code'
 
         # Idempotency pre-check BEFORE creating a new project: a retried create call
@@ -809,6 +819,23 @@ class CoveOrchestrator:
         if project.get('busy'):
             raise CoveServiceError(409, 'PROJECT_BUSY', 'This project is already running a job.')
 
+        chosen_engine = (engine or project.get('engine') or 'chat').strip()
+        # Explicit retry selections take precedence over the previous failed route.
+        # The UI sends profile, not model; only reuse the saved route when
+        # neither explicit selection was provided.
+        chosen_model = normalize_route_model(model, profile) or normalize_route_model(None, project.get('profile'))
+        messages = project.get('messages') or []
+        last_user = next((m.get('text') for m in reversed(messages) if m.get('role') == 'user'), None) or ''
+        if not last_user.strip():
+            title = project.get('title') or ''
+            last_user = 'Continue the task' if diagnostics_requested(title) else title or 'Continue the task'
+        resume_suffix = '\n\n[Resume from the current saved workspace checkpoint. Continue and complete/fix the remaining work; do not wipe unrelated saved files.]'
+        # Repeated retries should not append the same instruction indefinitely.
+        while last_user.endswith(resume_suffix):
+            last_user = last_user[:-len(resume_suffix)]
+        prompt = last_user + resume_suffix
+
+        self._authorize_diagnostics(user, chosen_engine, project.get('mode'), prompt)
         revision = (project.get('handoff') or {}).get('rev')
         if resume_from_checkpoint and revision and project.get('mode') == 'code':
             try:
@@ -816,19 +843,6 @@ class CoveOrchestrator:
             except (ValueError, OSError, KeyError, TypeError):
                 raise CoveServiceError(409, 'CHECKPOINT_UNAVAILABLE',
                     'The checkpoint could not be verified. No new worker started. Review saved files before retrying.') from None
-
-        chosen_engine = (engine or project.get('engine') or 'chat').strip()
-        # Explicit retry selections take precedence over the previous failed route.
-        # The UI sends profile, not model; only reuse the saved route when
-        # neither explicit selection was provided.
-        chosen_model = normalize_route_model(model, profile) or normalize_route_model(None, project.get('profile'))
-        messages = project.get('messages') or []
-        last_user = next((m.get('text') for m in reversed(messages) if m.get('role') == 'user'), None) or project.get('title') or 'Continue the task'
-        resume_suffix = '\n\n[Resume from the current saved workspace checkpoint. Continue and complete/fix the remaining work; do not wipe unrelated saved files.]'
-        # Repeated retries should not append the same instruction indefinitely.
-        while last_user.endswith(resume_suffix):
-            last_user = last_user[:-len(resume_suffix)]
-        prompt = last_user + resume_suffix
 
         return await self.submit_job(
             user,
