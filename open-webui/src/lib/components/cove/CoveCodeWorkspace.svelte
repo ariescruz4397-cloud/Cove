@@ -279,7 +279,7 @@
 	$: htmlFiles = (current?.files || []).filter((f: any) => /\.(html?)$/i.test(f.name));
 	$: engineInfo = status?.engines?.[engine] || {};
 	$: engineAvailable = engineInfo.available === true;
-	$: engineDisabledReason = engineInfo.reason || `${engineLabel(engine)} requires the official CLI binary and a isolated runtime to be ready.`;
+	$: engineDisabledReason = engineInfo.reason || `${engineLabel(engine)} requires its verified runtime and sandbox.`;
 	$: validation = lastAssistant?.validation;
 	$: toolRows = busy ? (current?.live?.tools || []) : (lastAssistant?.tools || current?.live?.tools || []);
 	$: statusBadge = !current
@@ -331,15 +331,16 @@
 		const id = project.id;
 		if (verifyProject === id + ':' + project.lastJobId && cliVerification && project.lastJobId) return;
 		verifyProject = id + ':' + project.lastJobId;
-		if (assistant.error || assistant.executionMode !== 'official-cli' || assistant.fixture !== false || !assistant.cliVersion || !assistant.model || !['saved','saved_no_html'].includes(assistant.codeStatus)) {
-			cliVerification = 'Not verified: no completed official CLI run with an observed serving model.';
+		const clone = assistant.engine === 'claude' && assistant.executionMode === 'cc-clone';
+		if (assistant.error || (!clone && assistant.executionMode !== 'official-cli') || assistant.fixture !== false || !assistant.cliVersion || !assistant.model || !['saved','saved_no_html'].includes(assistant.codeStatus)) {
+			cliVerification = 'Not verified: no completed engine run with an observed serving model.';
 			return;
 		}
 		try {
 			const marker = await coveApiText('/projects/file?chat=' + encodeURIComponent(id) + '&name=cove-cli-check.txt');
 			if (current?.id !== id) return;
 			cliVerification = marker === 'COVE-CLI-OK' || marker === 'COVE-CLI-OK\n'
-				? 'Verified: official CLI, observed serving model and exact saved marker file.'
+				? `Verified: ${clone ? 'cc-clone' : 'official CLI'}, observed serving model and exact saved marker file.`
 				: 'Not verified: the saved marker does not match.';
 		} catch { if (current?.id === id) cliVerification = 'Not verified: marker file could not be read.'; }
 	}
@@ -685,7 +686,7 @@
 					<span class="workspace-icon" aria-hidden="true">⌘</span>
 					<div class="workspace-title"><strong>{current?.title || 'New coding project'}</strong>
 						<small class="engine-line">
-                            <select aria-label="Project engine" value={engine} disabled={busy || projectOpening || !!deletingProject}
+                            <select class:clone={engine === 'claude'} aria-label="Project engine" value={engine} disabled={busy || projectOpening || !!deletingProject}
                                 on:change={e => chooseEngine(e.currentTarget.value)}>
                                 {#each COVE_CODE_ENGINES as eng}
                                     <option value={eng} disabled={!status?.engines?.[eng]?.available}>{engineLabel(eng)}{status?.engines?.[eng]?.available ? '' : ' — ' + (status?.engines?.[eng]?.reason || 'Unavailable')}</option>
@@ -718,7 +719,7 @@
 							<div class="conversation-messages" aria-label="Build conversation" aria-live="polite">
 								{#each current.messages as m, i (i)}
 									<article class="conversation-message" class:from-user={m.role === 'user'}>
-										<div class="message-label">{m.role === 'user' ? 'You' : engineLabel(m.engine || engine)}
+										<div class="message-label">{m.role === 'user' ? 'You' : (m.engine || engine) === 'claude' && m.executionMode !== 'cc-clone' ? (m.executionMode === 'official-cli' ? 'Claude Code (official CLI)' : 'Claude Code') : engineLabel(m.engine || engine)}
 											{#if m.model && !m.error && !m.failureKind}<small>{displayModelName(m.model)}{#if m.modelRequested && displayModelName(m.modelRequested) !== displayModelName(m.model)} (from {displayModelName(m.modelRequested)}){/if}</small>{/if}
 										</div>
 										{#if m.role === 'assistant' && /API Error:|returned HTTP 429|returned HTTP 503|RESOURCE_EXHAUSTED/i.test(m.text || '')}
@@ -805,10 +806,13 @@
 								<button class="work-btn primary compact" type="button" disabled={checking || (manageLocked && check?.status !== 'building')}
 									on:click={() => check && check.status !== 'idle' ? (checkOpen = true) : testBuild('review')}>Test / build · MacNAS</button>
 								{#if check && check.status !== 'idle'}<span role="status">Test only · {check.status}</span>{/if}
+								{#if engine !== 'claude' || current.hostDiagnosticsEnabled}
 								<button class="work-btn compact" type="button" disabled={manageLocked}
 									aria-pressed={!!current.hostDiagnosticsEnabled} on:click={hostDiagnosticsPreference}>
 									{current.hostDiagnosticsEnabled ? 'Turn off host diagnostics' : 'Allow host diagnostics'}
 								</button>
+								{/if}
+								{#if engine === 'claude'}<span>Host diagnostics unavailable in cc-clone</span>{/if}
 								<button class="work-btn compact" type="button" disabled={manageLocked}
 									on:click={() => deploymentDecision('review')}>Review deployment</button>
 								{#if managed?.status === 'published' && managed.requestId === current.deploymentReview?.requestId && !deploymentView}
@@ -1033,6 +1037,7 @@
 	.desktop-loading {text-align:center;padding:40px;color:var(--muted);}
 	.engine-line {display:flex;align-items:center;gap:5px;white-space:nowrap}
     .engine-line select {width:8.6rem;max-width:100%;padding:3px 4px;border:0;background-color:transparent;color:inherit;font:inherit;cursor:pointer;appearance:auto}
+    .engine-line select.clone {width:11.5rem}
     .engine-line option {background:Canvas;color:CanvasText}
     .handoff {display:block;overflow-wrap:anywhere;color:var(--muted)}
     .workspace-bar {display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 18px;border-bottom:1px solid var(--line);min-width:0;}

@@ -1,8 +1,4 @@
-"""Official Claude Code / Codex CLI engine runner with genuine Linux bwrap OS sandbox.
-
-Replaces all custom Anthropic Messages / Responses tool loops. Only real official CLI
-processes (verified by package SRI + version + binary SHA-256 + in-sandbox --version and
---help flag contract checks) are ever executed for engine='claude' or engine='codex'.
+"""Pinned cc-clone and official Codex/OpenCode/Antigravity sandbox runner.
 
 Security boundaries:
 - Runs ONLY inside ``LinuxBwrap`` OS sandbox via ``cli_sandbox`` (user/mount/pid/net/uts
@@ -96,14 +92,10 @@ except ImportError:
     from gateway_broker import ScopedGatewayBroker  # type: ignore
     from host_diagnostics import collect, prepare_bindings, PROMPT_INSTRUCTIONS  # type: ignore
 
+CC_SHA256 = "2d6dcd1194c98d96f144cb338d6aea9490de4e9dd4f5169ec825394ed9575f7f"
+CC_NODE = ["/usr/bin/node", "--disable-wasm-trap-handler", "--max-old-space-size=128"]
+
 PACKAGE_EXPECTATIONS = {
-    "claude": {
-        "package": CLAUDE_CODE_NPM_PACKAGE,
-        "version": PINNED_VERSIONS["claude"],
-        "sri": CLAUDE_CODE_NPM_SRI,
-        "platformPackage": CLAUDE_CODE_LINUX_X64_PACKAGE,
-        "platformSri": CLAUDE_CODE_LINUX_X64_SRI,
-    },
     "codex": {
         "package": CODEX_NPM_PACKAGE,
         "version": PINNED_VERSIONS["codex"],
@@ -140,7 +132,7 @@ def _is_relative_to(child: str, parent: str) -> bool:
 
 
 class OfficialCliEngineRunner:
-    """Runs official Claude Code and Codex CLIs inside Linux bwrap OS sandboxes only."""
+    """Runs verified coding engines inside Linux bwrap OS sandboxes only."""
 
     def __init__(
         self,
@@ -187,13 +179,31 @@ class OfficialCliEngineRunner:
             ov["is_test_double"] = True
             return ov, None, None
 
+        if engine == "claude":
+            # A different immutable directory. Never consult a legacy Claude installation.
+            root = self.provision_root / "cc-clone"
+            entry = root / "runtime.cjs"
+            try:
+                valid = (not root.is_symlink() and not entry.is_symlink() and entry.is_file()
+                         and entry.stat().st_nlink == 1 and list(root.iterdir()) == [entry]
+                         and _sha256_file(entry) == CC_SHA256)
+            except OSError:
+                valid = False
+            if not valid:
+                return None, "CC_CLONE_UNVERIFIED", (
+                    f"Missing or unverified cc-clone {PINNED_VERSIONS[engine]}. "
+                    "Provision only the pinned runtime.cjs in cc-clone/. No engine substitution.")
+            return {"cliDir": str(root.resolve()), "binaryInSandbox": "/opt/cove-cli/runtime.cjs",
+                    "binaryRelpath": "runtime.cjs", "binarySha256": CC_SHA256,
+                    "ccClone": True, "is_test_double": False}, None, None
+
         manifest_path = self.provision_root / engine / "provisioning.json"
         if not manifest_path.is_file():
             if engine in RELEASE_EXPECTATIONS:
                 return None, "CLI_BINARY_NOT_PROVISIONED", f"Official pinned {engine} release is not provisioned in Cove."
             exp = PACKAGE_EXPECTATIONS[engine]
             return None, "CLI_BINARY_NOT_PROVISIONED", (
-                f"Official {'Claude Code' if engine == 'claude' else 'Codex'} CLI is not provisioned inside the lab. "
+                "Official Codex CLI is not provisioned inside the lab. "
                 f"Dot must install pinned {exp['package']}@{exp['version']} (plus Linux platform package {exp['platformPackage']}) "
                 f"into {self.provision_root / engine} and write a verified provisioning.json (see CLI_ENGINE_INTEGRATION_PLAN.md)."
             )
@@ -231,7 +241,7 @@ class OfficialCliEngineRunner:
             return None, "CLI_BINARY_PATH_INVALID", "binaryRelpath in provisioning.json must be a safe relative path."
         resolved_host = Path(cli_dir).joinpath(*binary_rel.split("/")).resolve()
         if not _is_relative_to(str(resolved_host), str(Path(cli_dir).resolve())) or not resolved_host.is_file():
-            return None, "CLI_BINARY_FILE_MISSING", f"Official CLI binary file not found safely inside cliDir: {binary_rel}"
+            return None, "CLI_BINARY_FILE_MISSING", f"Coding runtime binary file not found safely inside cliDir: {binary_rel}"
         # Symlinks are allowed inside cliDir (npm bin links), but target must stay inside cliDir.
         resolved_cli_root = Path(cli_dir).resolve()
         real_rel = os.path.relpath(str(resolved_host), str(resolved_cli_root)).replace(os.sep, "/")
@@ -267,7 +277,9 @@ class OfficialCliEngineRunner:
 
     def _run_bwrap_preflight(self, cli_dir: str, binary_in_sandbox: str, engine: str, manifest_spec: dict[str, Any]) -> dict[str, Any]:
         """Run --version and --help inside an isolated network-disabled bwrap sandbox (cached by sha)."""
-        if binary_in_sandbox.endswith(".js"):
+        if manifest_spec.get("ccClone"):
+            run_target = [*CC_NODE, binary_in_sandbox]
+        elif binary_in_sandbox.endswith(".js"):
             run_target = ["/usr/bin/node", binary_in_sandbox]
         elif binary_in_sandbox.endswith(".py"):
             run_target = ["/usr/bin/python3", binary_in_sandbox]
@@ -323,7 +335,7 @@ class OfficialCliEngineRunner:
             "reason": f"Unknown engine '{engine}'.",
             "missing": [],
             "pinnedVersion": PINNED_VERSIONS.get(engine),
-            "executionMode": "synthetic-test-double" if self.allow_test_double else "official-cli",
+            "executionMode": "synthetic-test-double" if self.allow_test_double else ("cc-clone" if engine == "claude" else "official-cli"),
             "fixture": bool(self.allow_test_double),
             "sandboxSummary": "Linux bwrap user/mount/pid/net namespaces; --unshare-net (no external network); per-job AF_UNIX free-only gateway broker; CapEff=0; NoNewPrivs=1; staged workspace only.",
         }
@@ -340,7 +352,7 @@ class OfficialCliEngineRunner:
 
         m_spec, m_code, m_reason = self._resolve_manifest(engine)
         if m_spec is None:
-            missing.append("official_pinned_cli_" + engine)
+            missing.append("pinned_cc_clone" if engine == "claude" else "official_pinned_cli_" + engine)
             all_reasons = [*reasons, m_reason or "CLI binary is not provisioned."]
             base["code"] = "CLI_VERSION_MISMATCH" if (m_code == "CLI_VERSION_MISMATCH" and not reasons) else "CLI_ENGINE_UNPROVISIONED"
             base["missing"] = missing
@@ -358,7 +370,7 @@ class OfficialCliEngineRunner:
             missing.append("verified_cli_binary_sha256")
             base["code"] = digest_or_reason or "CLI_BINARY_SHA256_MISMATCH"
             base["missing"] = missing
-            base["reason"] = "Official CLI binary SHA-256 does not match its provisioning manifest. Refusing to run tampered/unverified binary."
+            base["reason"] = "Coding runtime binary SHA-256 does not match its provisioning manifest. Refusing to run tampered/unverified binary."
             return base
 
         if verify_runtime and self._bwrap_probe().get("available"):
@@ -378,7 +390,11 @@ class OfficialCliEngineRunner:
                         if expected_ver not in raw["version_out"]:
                             pre = {"ok": False, "reason": f"CLI --version reported '{raw['version_out'][:80]}' instead of pinned {expected_ver}."}
                     if pre is None:
-                        ok_contract, missing_toks = check_flag_contract(engine, raw["help_text"])
+                        if m_spec.get("ccClone"):
+                            ok_contract = raw["help_text"].strip() == "cc-clone --run MODEL TURNS PROMPT"
+                            missing_toks = ["--run"]
+                        else:
+                            ok_contract, missing_toks = check_flag_contract(engine, raw["help_text"])
                         if not ok_contract:
                             pre = {"ok": False, "reason": f"CLI help output missing required flags: {', '.join(missing_toks)}", "missingTokens": missing_toks}
                         else:
@@ -403,13 +419,16 @@ class OfficialCliEngineRunner:
             base["executionMode"] = "synthetic-test-double"
             base["fixture"] = True
             base["reason"] = "TEST DOUBLE ONLY: synthetic fixture script (NOT official CLI) running inside verified bwrap OS sandbox. Enabled only in test configuration."
+        elif m_spec.get("ccClone"):
+            base.update(executionMode="cc-clone", fixture=False,
+                        reason=f"cc-clone {PINNED_VERSIONS[engine]} verified in the Cove sandbox.")
         else:
             base["executionMode"] = "official-cli"
             base["fixture"] = False
             base["reason"] = f"Official pinned CLI (version {PINNED_VERSIONS[engine]}, SHA-256 verified, --version and --help contract verified inside bwrap) and OS sandbox are ready."
         return base
 
-    # ---------------- Official CLI execution ----------------
+    # ---------------- Coding runtime execution ----------------
 
     def _build_round_spec(
         self,
@@ -426,7 +445,10 @@ class OfficialCliEngineRunner:
         is_js = bin_path.endswith(".js")
         is_py = bin_path.endswith(".py")
         help_text = getattr(self, "_help_text_cache", {}).get(manifest_spec["cliDir"] + "|" + manifest_spec["binaryInSandbox"])
-        if engine == "claude":
+        if engine == "claude" and manifest_spec.get("ccClone"):
+            cli_argv = [*CC_NODE, bin_path, "--run", route_model, str(max(1, min(12, int(max_turns)))), prompt]
+            env_extra = {"COVE_RELAY": f"http://127.0.0.1:{RELAY_PORT_TOKEN}"}
+        elif engine == "claude" and self.allow_test_double and manifest_spec.get("is_test_double"):
             cli_argv = build_claude_argv(
                 cli_bin=bin_path,
                 route_model=route_model,
@@ -500,7 +522,7 @@ class OfficialCliEngineRunner:
         register_proc: Callable[[Any | None], None] | None = None,
         host_diagnostics: bool = False,
     ) -> dict[str, Any]:
-        """Execute official CLI with checkpointed free-only quota/rate-limit handoff.
+        """Execute the selected runtime with checkpointed free-only quota/rate-limit handoff.
 
         Returns dict: ``{'ok': bool, 'final': dict|None, 'error': dict|None, 'handoffs': list}``
         Workspace changes are always collected back into ``workspace_dir`` before checkpoints
@@ -518,11 +540,15 @@ class OfficialCliEngineRunner:
                 "handoffs": [],
                 "error": {
                     "code": status.get("code") or "CLI_ENGINE_UNPROVISIONED",
-                    "message": status.get("reason") or "Official CLI runtime is not provisioned.",
+                    "message": status.get("reason") or "Coding runtime runtime is not provisioned.",
                     "failure_kind": "eligibility",
                 },
             }
-        execution_mode = "synthetic-test-double" if status.get("executionMode") == "synthetic-test-double" else "official-cli"
+        execution_mode = status.get("executionMode") or ("cc-clone" if engine == "claude" else "official-cli")
+        clone = execution_mode == "cc-clone"
+        if clone:
+            timeout_seconds = min(600, timeout_seconds)
+            max_handoffs = min(2, max_handoffs)
         is_fixture = bool(status.get("fixture"))
 
         m_spec, _, m_reason = self._resolve_manifest(engine)
@@ -550,12 +576,17 @@ class OfficialCliEngineRunner:
                 candidates.append(cand_s)
 
         async def check_eligible(cand_model: str) -> tuple[bool, str]:
+            if clone and not cand_model.startswith("cove:model:"):
+                return False, "cc-clone requires an eligible free Code model or combo."
             res = validate_route_fn(engine, cand_model)
             if inspect.isawaitable(res):
                 res = await res
             if not isinstance(res, dict) or not res.get("ok"):
                 reason = (res or {}).get("reason") or (res or {}).get("message") or "Route not eligible for free-only engine execution."
                 return False, str(reason)
+            if clone and (res.get("ok") is not True or res.get("engine") != "claude"
+                          or res.get("routeKind") != "model" or res.get("model") != cand_model):
+                return False, "FCC did not verify the exact cc-clone Code model."
             return True, ""
 
         current_idx = 0
@@ -603,7 +634,7 @@ class OfficialCliEngineRunner:
                     f"Original task:\n{prompt}"
                 )
 
-            diagnostics = host_diagnostics is True and not is_fixture
+            diagnostics = host_diagnostics is True and not is_fixture and not clone
             if diagnostics:
                 round_prompt = PROMPT_INSTRUCTIONS + '\n\n' + round_prompt
 
@@ -616,7 +647,8 @@ class OfficialCliEngineRunner:
                 require_job_bearer=False,
                 allowed_models={cur_model},
                 engine_header=engine,
-                max_requests=600,
+                max_requests=12 if clone else 600,
+                clone_only=clone,
             )
             spec_path = round_dir / "sandbox-task.json"
             self._build_round_spec(
@@ -772,7 +804,7 @@ class OfficialCliEngineRunner:
             if timed_out:
                 last_error = {
                     "code": "CLI_ROUND_TIMEOUT",
-                    "message": f"Official CLI exceeded the {int(timeout_seconds)}s round wall-clock timeout and the OS sandbox was terminated.",
+                    "message": f"Coding runtime exceeded the {int(timeout_seconds)}s round wall-clock timeout and the OS sandbox was terminated.",
                     "failure_kind": "transport",
                     "served_model": (broker_sum["servedModels"][-1] if broker_sum["servedModels"] else None),
                 }
@@ -780,6 +812,17 @@ class OfficialCliEngineRunner:
 
             outcome = normalize_cli_events(engine, stdout_lines, model_requested=cur_model, returncode=rc)
             observed = broker_sum.get("upstreamStatuses") or []
+            if clone and collected["skipped"]:
+                outcome.update(ok=False, failure_kind="internal", code="CC_CLONE_COPYBACK_INCOMPLETE",
+                               message="Some workspace outputs were rejected. Check paths and file sizes.")
+            if clone and outcome["ok"] and (rc != 0 or not broker_sum["servedModels"]
+                    or outcome.get("cli_version") != PINNED_VERSIONS["claude"]):
+                outcome.update(ok=False, failure_kind="transport", code="CC_CLONE_UNCONFIRMED",
+                               message="Missing confirmed cc-clone completion or serving model.")
+            if clone and any(block.get("code") == "CC_CLONE_MODEL_UNCONFIRMED"
+                             for block in broker_sum.get("recentBlocks", [])):
+                outcome.update(ok=False, failure_kind="eligibility", code="CC_CLONE_MODEL_UNCONFIRMED",
+                               message="FCC did not confirm the exact selected model. No tool call was accepted from that reply.")
             if outcome["ok"] and not is_fixture and (not observed or not 200 <= observed[-1] < 300):
                 outcome.update(ok=False, failure_kind="transport", code="CLI_UNCONFIRMED_RESPONSE",
                                message="The CLI ended without a successful final gateway response.")
@@ -811,7 +854,7 @@ class OfficialCliEngineRunner:
             kind = str(outcome.get("failure_kind") or "model_defect")
             err_payload = {
                 "code": outcome.get("code") or "CLI_EXECUTION_FAILED",
-                "message": outcome.get("message") or "Official CLI did not complete the task.",
+                "message": outcome.get("message") or "Coding runtime did not complete the task.",
                 "failure_kind": kind,
                 "text_so_far": outcome.get("text_so_far") or "",
                 "tools": outcome.get("tools") or [],

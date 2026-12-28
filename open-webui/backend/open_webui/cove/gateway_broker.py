@@ -202,6 +202,15 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                 self._deny(400, "INVALID_JSON_BODY", "Request body must be a JSON object.")
                 return
 
+            if b.clone_only:
+                tools = parsed.get("tools")
+                if (path != "/v1/messages" or b.engine_header != "claude" or parsed.get("stream") is not True
+                        or parsed.get("max_tokens") != 4096 or not isinstance(tools, list)
+                        or len(tools) != 6 or not all(isinstance(t, dict) for t in tools)
+                        or {str(t.get("name")) for t in tools} != {"Read", "Write", "Edit", "Glob", "Grep", "Bash"}):
+                    self._deny(403, "CC_CLONE_SCOPE", "Expected the bounded cc-clone Messages contract.")
+                    return
+
             normalized = parsed
             if b.engine_header == "claude" and path == "/v1/messages":
                 normalized = normalize_claude_system(parsed)
@@ -245,6 +254,14 @@ class _BrokerHandler(BaseHTTPRequestHandler):
                 with b.lock:
                     b.upstream_statuses.append(int(resp.status))
                     b.upstream_statuses = b.upstream_statuses[-20:]
+                if b.clone_only and 200 <= resp.status < 300:
+                    # FCC reports provider/model; the orchestrator expands combos before launch.
+                    # Check EVERY turn before relaying even the first tool delta.
+                    if (not model.startswith("cove:model:") or
+                            resp.getheader("x-cove-served-model") != model.removeprefix("cove:model:")):
+                        self._deny(502, "CC_CLONE_MODEL_UNCONFIRMED",
+                                   "FCC did not confirm the pinned serving model.")
+                        return
                 self.send_response(resp.status)
                 for key, val in resp.getheaders():
                     lk = key.lower()
@@ -344,6 +361,7 @@ class ScopedGatewayBroker:
         allowed_models: set[str] | list[str] | tuple[str, ...] = (),
         engine_header: str = "",
         require_job_bearer: bool = False,
+        clone_only: bool = False,
         max_body_bytes: int = 16 * 1024 * 1024,
         max_requests: int = 400,
         timeout_seconds: float = 180.0,
@@ -362,7 +380,8 @@ class ScopedGatewayBroker:
         self.require_job_bearer = bool(require_job_bearer)
         self.allowed_models = {str(m) for m in allowed_models}
         self.engine_header = engine_header
-        self.max_body_bytes = int(max_body_bytes)
+        self.clone_only = clone_only
+        self.max_body_bytes = min(524288, int(max_body_bytes)) if clone_only else int(max_body_bytes)
         self.max_requests = int(max_requests)
         self.timeout_seconds = float(timeout_seconds)
         self.lock = threading.Lock()

@@ -24,7 +24,7 @@ export const COVE_NAV: CoveNavItem[] = [
 		id: 'code',
 		label: 'Code',
 		title: 'Code',
-		subtitle: 'Isolated Claude Code, Codex, OpenCode and Antigravity engines on explicit free routes',
+		subtitle: 'Isolated Claude Code (cc-clone), Codex, OpenCode and Antigravity engines on explicit free routes',
 		icon: 'code',
 		href: '/cove/code'
 	},

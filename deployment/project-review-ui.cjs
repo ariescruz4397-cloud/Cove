@@ -47,10 +47,10 @@ async function main(){
  const pid='fixture_code', model='cove:model:fixture/qa',errors=[],loaded=new Set(),ops=[];
  const plan={summary:'Private dashboard <b>literal</b>',runtime:'python-fastapi',hostDiagnostics:true,
   build:['fixture build'],start:'fixture start',healthPath:'/health',testEvidence:'Synthetic only'};
- const chat={id:pid,mode:'code',title:'Fixture Pulse',engine:'codex',profile:model,hostDiagnosticsEnabled:false,files:[],messages:[],checkpoints:[{rev:'abcd1234'}]};
+ const chat={id:pid,mode:'code',title:'Fixture Pulse',engine:'codex',profile:model,hostDiagnosticsEnabled:false,files:[],messages:['official-cli','cc-clone'].map((executionMode,i)=>({id:'msg'+i,role:'assistant',content:'Fixture '+i,engine:'claude',executionMode})),checkpoints:[{rev:'abcd1234'}]};
  const record={projectId:pid,digest:'b'.repeat(64),requestId:'c'.repeat(32),revision:'abcd1234',fileCount:2,bytes:1234,plan,
   files:['cove-deploy.json','main.py'].map(name=>({name,size:617,sha256:'e'.repeat(64)}))};
- let reject=false, sessions=0
+ let reject=false, sessions=0, submitted=[]
  let testOnly={status:'idle'},testOps=[],blocked=false
  const testDecision={mode:'test-build',requestId:'f'.repeat(32),digest:'d'.repeat(64)}
  const worker={status:'idle',available:!!managed}
@@ -107,10 +107,14 @@ async function main(){
     return r.fulfill({json:data[url]??[]})
   }
   const key=url.slice('/api/v1/cove/'.length)
-  if(key==='status')return r.fulfill({json:{providerMode:'fixture',engines:{codex:{available:true,allowedProfiles:[model]}}}})
+  if(key==='status')return r.fulfill({json:{providerMode:'fixture',engines:{claude:{available:true,allowedProfiles:[model]},codex:{available:true,allowedProfiles:[model]}}}})
   if(key==='chats')return r.fulfill({json:{chats:[chat]}})
   if(key==='build')return r.fulfill({json:{chat,chats:[chat]}})
-  if(key==='routing')return r.fulfill({json:{freeOnly:true,models:[],combos:[],providers:[]}})
+  if(key==='routing')return r.fulfill({json:{freeOnly:true,routes:{[model]:{}},models:[{id:'fixture/qa',profile:model,ready:true,free:true,code:true}],combos:[],providers:[]}})
+  if(key==='code/send'){
+   submitted.push(r.request().postDataJSON())
+   return r.fulfill({json:{chat}})
+  }
   if(key.startsWith('projects/'+pid+'/test-build/')){
     assert.equal(role,'admin')
     const req=r.request(), op=key.split('/').at(-1)
@@ -145,6 +149,32 @@ async function main(){
  const load=async()=>{await p.goto(base+'/?coveEngine=codex&coveProject='+pid);await p.locator('#project-select').waitFor()}
  try{
  await load()
+ const cloneOption=p.locator('select[aria-label="Project engine"] option[value="claude"]')
+ assert.equal(await cloneOption.textContent(),'Claude Code (cc-clone)')
+ assert.equal(await cloneOption.isDisabled(),false)
+ await p.locator('.message-label').filter({hasText:'Claude Code (official CLI)'}).first().waitFor({timeout:5000})
+ await p.locator('.message-label').filter({hasText:'Claude Code (cc-clone)'}).first().waitFor({timeout:5000})
+ const picker=p.locator('select[aria-label="Project engine"]')
+ const composer=p.getByRole('textbox',{name:'Code request'})
+ await composer.fill('Create hello.txt')
+ await picker.selectOption('claude',{timeout:6000})
+ assert.equal(await composer.inputValue(),'Create hello.txt')
+ if(role==='admin'){
+  await p.getByText('Host diagnostics unavailable in cc-clone',{exact:true}).waitFor({timeout:5000})
+  assert.equal(await btn('Allow host diagnostics').count(),0)
+  await shot('clone')
+  const reviewButton=btn('Review deployment')
+  await reviewButton.click({trial:true,timeout:4500})
+  assert(await reviewButton.evaluate(el=>{const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))}))
+ }
+ const sent=p.waitForResponse(res=>res.url().endsWith('/code/send'),{timeout:8000})
+ await btn('Send to Claude Code (cc-clone)').click({timeout:6000})
+ await sent
+ assert.equal(submitted.length,1)
+ assert.deepEqual([submitted[0].engine,submitted[0].profile,submitted[0].id,submitted[0].text],['claude',model,pid,'Create hello.txt'])
+ await load()
+ await picker.selectOption('codex')
+ assert.equal(await picker.inputValue(),'codex')
  const review=btn('Review deployment')
  if(role!=='admin'){
   assert.equal(await btn('Test / build · MacNAS').count(),0)

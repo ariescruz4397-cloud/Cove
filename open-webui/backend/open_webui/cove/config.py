@@ -11,7 +11,7 @@ from open_webui.env import DATA_DIR
 COVE_ENGINES = ('chat', 'claude', 'codex', 'opencode', 'antigravity')
 ENGINE_LABELS = {
     'chat': 'Ordinary Chat',
-    'claude': 'Claude Code',
+    'claude': 'Claude Code (cc-clone)',
     'codex': 'Codex',
     'opencode': 'OpenCode',
     'antigravity': 'Antigravity',

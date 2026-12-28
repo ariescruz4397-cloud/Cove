@@ -235,6 +235,8 @@ class CoveOrchestrator:
         if host_diagnostics:
             if getattr(user, 'role', None) != 'admin' or engine == 'chat' or mode != 'code':
                 raise CoveServiceError(403, 'HOST_DIAGNOSTICS_FORBIDDEN', 'MacNAS diagnostics require an authenticated administrator coding job.')
+            if engine == 'claude':
+                raise CoveServiceError(422, 'CC_CLONE_NO_DIAGNOSTICS', 'cc-clone has no host diagnostics. Choose a supported engine for /macnas.')
             if not diagnostics_permitted():
                 raise CoveServiceError(422, 'HOST_DIAGNOSTICS_DISABLED', 'MacNAS diagnostics are not enabled on this host.')
 
@@ -347,7 +349,7 @@ class CoveOrchestrator:
                 self._authorize_diagnostics(user, engine, mode, prompt)
             elif (owned and owned.get('hostDiagnosticsEnabled') is True
                   and existing.get('hostDiagnosticsEnabled') is True and existing.get('mode') == 'code'
-                  and mode == 'code' and engine != 'chat' and getattr(user, 'role', None) == 'admin'
+                  and mode == 'code' and engine not in ('chat', 'claude') and getattr(user, 'role', None) == 'admin'
                   and diagnostics_permitted()):
                 host_diagnostics = True
             if retry_key and existing.get('retryKey') != retry_key:

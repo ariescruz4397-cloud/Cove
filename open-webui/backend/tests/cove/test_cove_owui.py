@@ -391,10 +391,10 @@ async def test_unprovisioned_cli_engines_disabled_in_status_and_rejected_on_subm
         assert ADMIN_TOKEN not in st.text and PROXY_TOKEN not in st.text
         assert data['engines']['claude']['available'] is False
         assert data['engines']['codex']['available'] is False
-        assert data['engines']['claude']['implementation'] == 'official-claude-code-cli-bwrap-sandbox'
-        assert '2.1.358' in data['engines']['claude']['reason']
+        assert data['engines']['claude']['implementation'] == 'cc-clone-bwrap-sandbox'
+        assert '0.1.0-cove.46441cb' in data['engines']['claude']['reason']
         assert '0.180.0' in data['engines']['codex']['reason']
-        assert data['engines']['claude']['executionMode'] == 'official-cli'
+        assert data['engines']['claude']['executionMode'] == 'cc-clone'
         assert 'cliEngines' in data
         assert isinstance(data['engines']['chat']['available'], bool)
 
@@ -404,7 +404,7 @@ async def test_unprovisioned_cli_engines_disabled_in_status_and_rejected_on_subm
         assert detail['code'] == 'CLI_ENGINE_NOT_PROVISIONED'
         assert detail['engine'] == 'claude'
         assert detail['neverSubstituted'] is True
-        assert '2.1.358' in detail['message']
+        assert '0.1.0-cove.46441cb' in detail['message']
         # Rejected before project creation and before any worker/job run
         assert store.list_projects('user_a_001', mode='code') == []
 

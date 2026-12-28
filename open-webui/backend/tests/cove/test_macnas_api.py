@@ -42,6 +42,70 @@ class DiagnosticAPI(unittest.IsolatedAsyncioTestCase):
             headers={'Origin':'http://fixture','Sec-Fetch-Site':'same-origin'})
         self.addAsyncCleanup(self.client.aclose)
 
+    @unittest.skipUnless(os.getenv('COVE_CLONE_QA') == '1', 'requires private Linux cc-clone canary')
+    async def test_real_cc_clone_send_and_continue(self):
+        import io
+        import json
+        import shutil
+        from open_webui.cove.cli_runner import OfficialCliEngineRunner
+        from test_cc_clone_linux import stream
+        root = self.root/'provision'
+        entry = root/'cc-clone'/'runtime.cjs'
+        entry.parent.mkdir(parents=True)
+        shutil.copyfile(Path(__file__).resolve().parents[2]/'open_webui/cove/cc_clone/runtime.cjs',entry)
+        self.orch.cli_runner = OfficialCliEngineRunner(provision_root=root)
+        model = 'cove:model:fixture/first'
+        self.adapter.validate_route.return_value = dict(ok=True, engine='claude', model=model, routeKind='model')
+        self.adapter.proxy_token = 'SYNTHETIC_FAKE_GATEWAY_TOKEN_FOR_TEST_1234'
+        requests = []
+        replies = [
+            stream(('Write',dict(file_path='hello.txt',content='hello'))), stream('Created'),
+            stream(('Read',dict(file_path='hello.txt'))),
+            stream(('Edit',dict(file_path='hello.txt',old_string='hello',new_string='continued'))),
+            stream('Edited'),
+        ]
+
+        class Upstream:
+            def __init__(self,*args,**kwargs):
+                pass
+
+            def request(inner, verb, url, body, headers):
+                self.assertTrue(url.endswith('/messages'))
+                self.assertEqual(headers['X-Cove-Engine'],'claude')
+                requests.append(json.loads(body))
+
+            def getresponse(inner):
+                data = io.BytesIO(replies.pop(0))
+                h = {'content-type':'text/event-stream','x-cove-served-model':'fixture/first'}
+                return NS(status=200, getheader=h.get, getheaders=h.items, read1=data.read1)
+
+            def close(self):
+                pass
+
+        with patch('http.client.HTTPConnection', Upstream):
+            await self.post(expected=422,engine='claude',model=model,text='/macnas inspect')
+            self.assertFalse(requests)
+            pid = await self.post(engine='claude',model=model,text='Create hello.txt')
+            ws = self.store.workspace_dir(self.user.id, pid)
+            project = self.store.get_project(self.user.id,pid)
+            self.assertTrue((ws/'hello.txt').exists(), str(project.get('messages',[]))[-450:])
+            self.assertEqual((ws/'hello.txt').read_bytes(), b'hello')
+            self.store.update_project(self.user.id, pid, {'hostDiagnosticsEnabled': True})
+            with patch('open_webui.cove.cli_runner.collect', new_callable=AsyncMock) as diagnostic:
+                same = await self.post(id=pid,engine='claude',model=model,text='Update hello.txt')
+                diagnostic.assert_not_awaited()
+            self.assertEqual(same,pid)
+            self.assertEqual((ws/'hello.txt').read_bytes(), b'continued')
+            project = self.store.get_project(self.user.id,pid)
+            self.assertEqual(len(project['messages']),4)
+            for msg in project['messages'][1::2]:
+                self.assertEqual(msg['executionMode'],'cc-clone')
+                self.assertEqual(msg['cliVersion'],'0.1.0-cove.46441cb')
+                self.assertEqual(msg['model'],'fixture/first')
+            self.assertEqual(len(requests),5)
+            self.assertIn('hello',str(requests[3]['messages'][-1]))
+            self.assertFalse(replies)
+
     async def post(self, path='code/send', expected=200, **extra):
         body = dict(engine='codex',model='cove:model:groq/qa',text='/macnas inspect')
         r = await self.client.post(path,json={**body,**extra})

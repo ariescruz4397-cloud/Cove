@@ -732,16 +732,16 @@ class TestOfficialCliGates(unittest.TestCase):
         st_codex = runner.provisioning_status("codex", verify_runtime=True)
         self.assertFalse(st_claude["available"])
         self.assertFalse(st_codex["available"])
-        self.assertIn("2.1.358", st_claude["reason"])
+        self.assertIn("cc-clone", st_claude["reason"])
         self.assertIn("0.180.0", st_codex["reason"])
-        self.assertIn("official_pinned_cli_claude", st_claude["missing"])
+        self.assertIn("pinned_cc_clone", st_claude["missing"])
         if sys.platform.startswith("linux"):
             self.assertNotIn("linux_os_sandbox_bwrap", st_claude["missing"])  # bwrap IS available on Linux/MacNAS
         else:
             self.assertIn("linux_os_sandbox_bwrap", st_claude["missing"])
-        self.assertEqual(st_claude["executionMode"], "official-cli")
+        self.assertEqual(st_claude["executionMode"], "cc-clone")
         self.assertFalse(st_claude["fixture"])
-        self.assertEqual(st_claude["pinnedVersion"], "2.1.358")
+        self.assertEqual(st_claude["pinnedVersion"], "0.1.0-cove.46441cb")
 
     def test_tampered_or_untrusted_cli_manifest_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -762,7 +762,7 @@ class TestOfficialCliGates(unittest.TestCase):
             r = OfficialCliEngineRunner(provision_root=prov_root, allow_test_double=False)
             st = r.provisioning_status("claude", verify_runtime=False)
             self.assertFalse(st["available"])
-            self.assertIn("CLI_PROVISIONING_SOURCE_UNVERIFIED", st["code"] if st["code"] != "CLI_ENGINE_UNPROVISIONED" else st["checks"]["cliBinary"]["code"])
+            self.assertIn("CC_CLONE_UNVERIFIED", st["code"] if st["code"] != "CLI_ENGINE_UNPROVISIONED" else st["checks"]["cliBinary"]["code"])
 
             # 2. correct provider but wrong version
             m.update({"provider": "official-npm", "version": "9.9.9"})
@@ -782,7 +782,7 @@ class TestOfficialCliGates(unittest.TestCase):
             (d / "provisioning.json").write_text(json.dumps(m), encoding="utf-8")
             st3 = r.provisioning_status("claude", verify_runtime=True)
             self.assertFalse(st3["available"])
-            self.assertIn("CLI_BINARY_SHA256_MISMATCH", str(st3.get("code")) + str(st3["checks"]["cliBinary"]))
+            self.assertIn("CC_CLONE_UNVERIFIED", str(st3.get("code")) + str(st3["checks"]["cliBinary"]))
 
 
 class TestBrokerAndRealBwrapSandbox(unittest.TestCase):
@@ -971,7 +971,7 @@ class TestStaticBackendWiring(unittest.TestCase):
                     if kw.arg == 'cli_runner':
                         # Only status endpoint passes nothing or orch.cli_runner - never constructing test runner
                         pass
-        self.assertIn('official-claude-code-cli-bwrap-sandbox', text)
+        self.assertIn('cc-clone-bwrap-sandbox', text)
         self.assertIn('modelEligibilityReady', text)
 
 

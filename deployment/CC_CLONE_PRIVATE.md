@@ -1,0 +1,28 @@
+# Private Cove cc-clone review
+
+Hold source, diffs and runtime for explicit redistribution approval. The originating package is private. A local Git commit confers no redistribution rights. Do not upload to a public remote or assume that the Electron app grants server rights.
+
+## Runtime
+
+The private manifest beside this file identifies the exact upstream Git blobs, reviewed runtime digest and tested Linux interpreter. The only file in the new runtime mount is `runtime.cjs`. It is the maintained CommonJS source for this adaptation. There is no install step or packaged dependency tree.
+
+The source was adapted from the pinned revision, independent of the working directory tip. Selected TypeScript sections were converted locally using Node 24.18.0 stripTypeScriptTypes in transform mode, then hardened and reviewed as JS. The selected sections are runAgentTurn and executeToolUse from agent.ts, EphemeralSession from session.ts, readSse and AnthropicProvider from provider.ts, and the six named tool definitions. Cove supplies the path policy, bounded dispatch, command argument parser, in-memory session lifetime and JSONL event adapter. No other provider, persistent session loader, key, Electron code, config discovery, hooks, plugin, attachment loader, subagent or compaction path is shipped. Maintain the reviewed JS directly. Re-importing whole upstream modules is unsafe.
+
+## Boundaries and compatibility
+
+- Existing projects and route profiles retain `claude`. The real mode is `cc-clone`. Historical official receipts remain distinct. The old npm manifest is ignored. Legacy command builders are restricted to explicit synthetic fixtures. This runtime cannot fall back to another engine.
+- The authenticated orchestrator expands combos into individual models. FCC must validate the concrete free Code profile for Claude. The existing broker inserts authorization outside the sandbox, enforces the model and Messages contract and checks the actual serving header on each successful reply. Unconfirmed, malformed, truncated or over-budget responses cannot count as completed. Temporary outages can use only the supplied, independently revalidated candidates after checkpointing. A manual pin has no fallback list.
+- The existing per-round bwrap worker retains isolated networking, private devices, no new privileges, rlimits, read-only tools, ephemeral HOME, staged workspace and confined copyback. The only network target is the private per-job Messages relay. Stop terminates the sandbox. A new round uses the current workspace and a new in-memory transcript. Redacted thinking stays opaque on the next request within that round and never enters UI events.
+- The Bash tool accepts only pwd, echo WORD, or cat, head, tail and wc with one workspace file. It spawns fixed programs with an empty input pipe and no shell evaluation. No arbitrary scripts, installers, user-provided flags, pipelines or shell writes. Grep is literal. Hidden paths, likely credentials, traversal and links are denied. Workspace contents may still contain secrets under arbitrary names. Never put secrets into coding projects.
+- Use managed Test / build and deployment review separately. The model has no approval action. Explicit /macnas diagnostics are rejected and prior project diagnostics consent is ignored by cc-clone. Other engines retain their original policy. A successful assistant message alone proves neither saved files nor working software.
+
+## Private provisioning after approval
+
+1. Check the live base and idle jobs. Retain the entire previous release, previous static manifest and old CLI provisioning. Refuse any drift. Verify the private release checksums and source tree offline.
+2. Check /usr/bin/node against the tested version and hash. Install only the pinned runtime.cjs under the configured Cove data root at the manifest's provisionRelative path. Require an operator-owned, immutable directory and file readable by the service, no symlink or hardlink, no sibling files and no service write access. Keep the manifest outside this mount. The runner independently verifies the runtime digest and in-sandbox version/help. Never point at the Electron app.
+3. Pair the versioned backend with the matched static artifact and preserve existing unrelated assets, downloads and cached-tab compatibility per the release runbook. No FCC, database, schema, credential, desktop or Quota Companion migration is required. Verify status using a disposable authenticated profile. Confirm engine label and version, project continuation, permission gates and no model substitution. Any live inference needs separate authorization.
+4. If checks fail, stop new submissions, drain or cancel candidate jobs, restore the prior app and static release as one unit, and verify previous health and assets. Remove only the candidate runtime from service visibility. Keep current user data, project checkpoints, releases, settings and old CLI provisioning intact.
+
+## Recheck
+
+On a disposable nonroot Linux test tree set PYTHONPATH to the backend, backend/open_webui/cove, backend/tests/cove and approved isolated API dependencies. Run `python3 -B -m unittest -v test_cc_clone_linux`. Set COVE_CLONE_QA=1 for `test_macnas_api.DiagnosticAPI.test_real_cc_clone_send_and_continue`. The outer Linux harness uses a private network namespace for the synthetic gateway. The ASGI test replaces only the upstream HTTP transport and auth with fixtures and uses the real runner. The managed suite also requires the existing approved caches. Run `node quota-companion/catalog-test.cjs` and the deployment/project-review-ui.cjs browser fixture against the verified extracted static tree with COVE_LOOPBACK=0. No real API tokens, real model requests or public sockets are needed.

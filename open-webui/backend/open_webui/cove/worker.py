@@ -1,7 +1,7 @@
 """Ordinary Chat streaming worker subprocess (FCC /cove/v1/chat/completions only).
 
 Claude Code and Codex engines are NEVER run here. They execute exclusively via
-``OfficialCliEngineRunner`` using the official CLI binaries inside a genuine OS
+``OfficialCliEngineRunner`` using pinned coding runtimes inside a genuine OS
 sandbox (see cli_runner.py / cli_sandbox.py). Custom HTTP tool loops have been removed.
 The FCC proxy token is read from COVE_FCC_PROXY_TOKEN env, not stored in spec files.
 """
@@ -167,7 +167,7 @@ def main() -> int:
         emit({
             'type': 'error',
             'code': 'CUSTOM_LOOP_RETIRED',
-            'message': 'Claude Code and Codex run only via OfficialCliEngineRunner (official CLIs inside an OS sandbox). Custom tool loops are retired.',
+            'message': 'Claude Code and Codex run only via OfficialCliEngineRunner (pinned runtimes inside an OS sandbox). Custom tool loops are retired.',
             'failure_kind': 'eligibility',
         })
         return 64

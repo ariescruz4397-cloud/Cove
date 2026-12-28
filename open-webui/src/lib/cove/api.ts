@@ -7,7 +7,7 @@ export type CoveEngine = 'chat' | 'claude' | 'codex' | 'opencode' | 'antigravity
 
 export const ENGINE_LABELS: Record<string, string> = {
 	chat: 'Chat',
-	claude: 'Claude Code',
+	claude: 'Claude Code (cc-clone)',
 	codex: 'Codex',
 	opencode: 'OpenCode',
 	antigravity: 'Antigravity'

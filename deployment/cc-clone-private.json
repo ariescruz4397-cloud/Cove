@@ -1,0 +1,58 @@
+{
+  "engine": "claude",
+  "executionMode": "cc-clone",
+  "version": "0.1.0-cove.46441cb",
+  "source": {
+    "source": "cc-clone",
+    "private": true,
+    "commit": "46441cb1b9ae3713d256c62680e7214c297f31d4",
+    "tree": "f4b9989b01d394d7d83e1559aec5e3a1ea6eb2b4",
+    "blobs": {
+      "src/agent.ts": "278043a566b4634f8f32baf12c5f6cdb8209caba",
+      "src/provider.ts": "bb6ec11b9dc9eb4295dfc00d5fbf64ea62399667",
+      "src/session.ts": "9b9a53a38c859f4cdc50b77efa143a3f571a9129",
+      "src/tools/bash.ts": "f767e5316aa1e26ac87e4eab315906dd94e01c66",
+      "src/tools/edit.ts": "7166de266de553f6600fdd0322583c97090f9acc",
+      "src/tools/glob.ts": "48e26720b44681ee9cc76c04f58d6ce0d7895bbd",
+      "src/tools/grep.ts": "d183689929a74676ffaee83c627e258d6718d4ae",
+      "src/tools/read.ts": "7884803a57e91461f39b8a6836db33b0d9521313",
+      "src/tools/write.ts": "b01a7adab45daaaefc9ef33da998c8d9c6f3bff5"
+    }
+  },
+  "entry": "open-webui/backend/open_webui/cove/cc_clone/runtime.cjs",
+  "sha256": "2d6dcd1194c98d96f144cb338d6aea9490de4e9dd4f5169ec825394ed9575f7f",
+  "provisionRelative": "cli-provision/cc-clone/runtime.cjs",
+  "linuxX64": {
+    "interpreter": "/usr/bin/node",
+    "testedVersion": "20.19.2",
+    "testedSha256": "ca0728526aa1cc4e3056decec848ecc6d2c5391cecdd4e21a0ebd221d665c84e",
+    "npm": [],
+    "systemCommands": [
+      "pwd",
+      "echo",
+      "cat",
+      "head",
+      "tail",
+      "wc"
+    ]
+  },
+  "tools": [
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Bash"
+  ],
+  "maxPerRound": {
+    "seconds": 600,
+    "turns": 12,
+    "toolCalls": 32,
+    "maxTokensPerTurn": 4096,
+    "requestBytes": 524288,
+    "responseBytes": 1048576,
+    "maxFileBytes": 1048576,
+    "commandMilliseconds": 5000
+  },
+  "maxHandoffs": 2
+}

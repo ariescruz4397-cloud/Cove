@@ -151,7 +151,7 @@ async def cove_status(
             return {
                 'engine': eng, 'available': False, 'code': 'CLI_STATUS_CHECK_ERROR',
                 'reason': f'CLI readiness check failed ({type(exc).__name__}). Engine disabled; never substituted.',
-                'missing': ['cli_status_check'], 'executionMode': 'official-cli',
+                'missing': ['cli_status_check'], 'executionMode': 'cc-clone' if eng == 'claude' else 'official-cli',
             }
 
     cli_claude = _cli_status_safe('claude')
@@ -181,7 +181,7 @@ async def cove_status(
         }
 
     engines = {
-        'claude': _merge_engine(cli_claude, model_engines.get('claude') or {}, 'official-claude-code-cli-bwrap-sandbox'),
+        'claude': _merge_engine(cli_claude, model_engines.get('claude') or {}, 'cc-clone-bwrap-sandbox'),
         'codex': _merge_engine(cli_codex, model_engines.get('codex') or {}, 'official-codex-cli-bwrap-sandbox'),
         'opencode': _merge_engine(cli_opencode, model_engines.get('opencode') or {}, 'official-opencode-cli-bwrap-sandbox'),
         'antigravity': _merge_engine(cli_antigravity, model_engines.get('antigravity') or {}, 'official-antigravity-cli-bwrap-sandbox'),

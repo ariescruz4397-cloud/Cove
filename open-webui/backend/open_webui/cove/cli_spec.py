@@ -1,9 +1,9 @@
-"""Official Claude Code / Codex CLI specifications, argv builders and JSONL event parsers.
+"""Cove CLI specifications, argv builders and JSONL event parsers.
 
 Pure standard library (no FastAPI / httpx imports) so it runs on any Linux Python 3.11+.
 
 This module NEVER impersonates the official CLIs:
-- Engine ``claude`` maps ONLY to the official Anthropic Claude Code CLI binary.
+- Engine ``claude`` maps to the private cc-clone runtime. Legacy argv is fixture-only.
 - Engine ``codex`` maps ONLY to the official OpenAI Codex CLI binary.
 - Synthetic test doubles are gated behind ``allow_test_double`` (never enabled by the HTTP
   router) and always label results with ``execution_mode='synthetic-test-double'`` and
@@ -42,7 +42,7 @@ CODEX_MIN_NODE = ">=16"
 CLAUDE_MIN_NODE = ">=18.0.0"
 
 PINNED_VERSIONS = {
-    "claude": PINNED_CLAUDE_CODE_VERSION,
+    "claude": "0.1.0-cove.46441cb",
     "codex": PINNED_CODEX_VERSION,
     "opencode": "2.3.2",
     "antigravity": "1.6.4",
@@ -355,10 +355,10 @@ def parse_claude_line(line: str) -> list[dict[str, Any]]:
     if t == "system":
         return [{
             "type": "meta",
-            "source": "claude-cli",
+            "source": "cc-clone" if obj.get("runtime") == "cc-clone" else "claude-cli",
             "subtype": obj.get("subtype"),
             "model": obj.get("model"),
-            "cli_version": obj.get("claude_code_version"),
+            "cli_version": obj.get("version") if obj.get("runtime") == "cc-clone" else obj.get("claude_code_version"),
             "session_id": obj.get("session_id"),
         }]
     if t == "stream_event":
