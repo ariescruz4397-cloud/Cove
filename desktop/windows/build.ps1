@@ -27,13 +27,18 @@ Copy-Item "$sdk/lib/net462/$core","$sdk/lib/net462/$forms","$sdk/runtimes/win-x6
 $extra=@()
 $flags=@('/target:winexe')
 if($Test){$flags=@('/target:exe','/define:QA'); $extra=@("$PSScriptRoot\Tests.cs")}
-Invoke-CoveCompiler @flags "/win32icon:$root\Cove.ico" "/win32manifest:$PSScriptRoot\Cove.manifest" "/out:$out\Cove.exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll "/r:$out\$core" "/r:$out\$forms" "$PSScriptRoot\Cove.cs" "$PSScriptRoot\Policy.cs" @extra
+Invoke-CoveCompiler @flags "/win32icon:$root\Cove.ico" "/win32manifest:$PSScriptRoot\Cove.manifest" "/out:$out\Cove.exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/resource:$PSScriptRoot\QuotaPanel.js,CoveQuotaPanel.js" "/r:$out\$core" "/r:$out\$forms" "$PSScriptRoot\Cove.cs" "$PSScriptRoot\Policy.cs" "$PSScriptRoot\QuotaData.cs" @extra
 if($Test){
+    Invoke-CoveCompiler /target:exe /r:System.Web.Extensions.dll "/out:$out\QuotaDataTests.exe" "$PSScriptRoot\QuotaDataTests.cs" "$PSScriptRoot\QuotaData.cs"
+    & "$out\QuotaDataTests.exe"
+    if($LASTEXITCODE){throw 'Quota bridge QA failed'}
     & "$out\Cove.exe"
     if($LASTEXITCODE){throw 'Cove QA failed'}
 } else {
+    Invoke-CoveCompiler /target:exe /r:System.Web.Extensions.dll "/out:$out\CoveQuotaBridge.exe" "$PSScriptRoot\QuotaBridgeHost.cs" "$PSScriptRoot\QuotaData.cs"
+    Copy-Item -LiteralPath "$PSScriptRoot\Register-QuotaBridge.ps1" -Destination $out
     $release=Join-Path $root 'Cove-windows-x64.zip'
-    $files=@('Cove.exe',$core,$forms,'WebView2Loader.dll','LICENSE.txt','NOTICE.txt') | ForEach-Object { Join-Path $out $_ }
+    $files=@('Cove.exe',$core,$forms,'WebView2Loader.dll','LICENSE.txt','NOTICE.txt','CoveQuotaBridge.exe','Register-QuotaBridge.ps1') | ForEach-Object { Join-Path $out $_ }
     Compress-Archive -LiteralPath $files -DestinationPath $release -Force
     Get-FileHash -LiteralPath "$out\Cove.exe",$release | Format-List Path,Hash
 }

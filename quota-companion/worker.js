@@ -1,9 +1,19 @@
-importScripts('core.js');
+importScripts('core.js','desktop-projection.js');
 const C=CoveQuotaCore, STORE='coveQuotaCompanionV1', ALARM='cove-quota-auto-v1';
 let busy=false;
-async function load(){const r=await chrome.storage.local.get(STORE);const s=r[STORE];return {accounts:Array.isArray(s?.accounts)?s.accounts.slice(0,12):[]};}
-async function save(s){await chrome.storage.local.set({[STORE]:s});}
-async function plan(){const s=await load();if(s.accounts.some(a=>a.auto&&!a.paused)){await chrome.alarms.create(ALARM,{delayInMinutes:10,periodInMinutes:10});}else await chrome.alarms.clear(ALARM);}
+async function load(){const r=await chrome.storage.local.get(STORE);const s=r[STORE];return {accounts:Array.isArray(s?.accounts)?s.accounts.slice(0,12):[],desktopShare:s?.desktopShare===true};}
+let desktopQueue=Promise.resolve();
+async function syncDesktop(s,forceClear=false){
+ const send=async()=>{try{
+  if(!await chrome.permissions.contains({permissions:['nativeMessaging']}))return {error:'Desktop share permission not granted.'};
+  const latest=await load();if(!latest.desktopShare&&!forceClear)return {ok:true};
+  const result=await chrome.runtime.sendNativeMessage('com.cove.quota_bridge',CoveDesktopProjection.project(latest,latest.desktopShare&&!forceClear));
+  return result?.ok===true?{ok:true}:{error:'Desktop bridge rejected the snapshot.'};
+ }catch{return {error:'Desktop bridge unavailable. Register the verified Cove Desktop bridge and retry.'};}};
+ const promise=desktopQueue.then(send,send);desktopQueue=promise.catch(()=>{});return promise;
+}
+async function save(s){await chrome.storage.local.set({[STORE]:s});if(s.desktopShare)await syncDesktop(s);}
+async function plan(){const s=await load();if(s.desktopShare||s.accounts.some(a=>a.auto&&!a.paused)){await chrome.alarms.create(ALARM,{delayInMinutes:10,periodInMinutes:10});}else await chrome.alarms.clear(ALARM);}
 function readGoogle(expected,projectName){
  const u=new URL(expected);
  if(location.origin!==u.origin||location.pathname!=='/rate-limit'||new URLSearchParams(location.search).get('project')!==u.searchParams.get('project'))return {reason:'Google Rate Limit URL or project ID changed.'};
@@ -75,7 +85,7 @@ async function refresh(id=null){
  // Do not apply an old snapshot to a changed account or opt-in configuration.
  now.accounts[i]={...existing,...(snapshot?{snapshot,paused:false,error:''}:{paused:true,error}),checkedAt:Date.now()};await save(now);
  }
- await plan();return {ok:true};
+ await plan();const s=await load();if(s.desktopShare)await syncDesktop(s);return {ok:true};
  }finally{busy=false;}
 }
 function projection(s){return {accounts:s.accounts.map(a=>({id:a.id,provider:a.provider,label:a.label,auto:a.auto===true,paused:a.paused===true,error:a.error||'',snapshot:a.snapshot||null,checkedAt:a.checkedAt||null}))};}
@@ -88,6 +98,13 @@ async function action(m,sender){
  if(m.op==='refresh'&&typeof m.id==='string')return refresh(m.id);
  if(!own)return {error:'Open companion settings to change dashboard access.'};
  if(m.op==='settings')return load();
+ if(m.op==='desktopShare'){
+  const s=await load();if(m.enabled===true){
+   if(!await chrome.permissions.contains({permissions:['nativeMessaging']}))return {error:'Desktop share permission not granted.'};
+   s.desktopShare=true;await chrome.storage.local.set({[STORE]:s});await plan();return syncDesktop(s);
+  }
+  s.desktopShare=false;await chrome.storage.local.set({[STORE]:s});const result=await syncDesktop(s,true);await plan();return result;
+ }
  if(m.op==='put'){
  const x=C.config(m.account);
  if(!await chrome.permissions.contains({origins:[C.HOSTS[x.provider]]}))return {error:'Grant the provider dashboard permission first.'};
@@ -101,4 +118,4 @@ async function action(m,sender){
 chrome.runtime.onMessage.addListener((m,sender,reply)=>{action(m||{},sender).then(reply,()=>reply({error:'Companion action failed.'}));return true;});
 chrome.alarms.onAlarm.addListener(a=>{if(a.name===ALARM)void refresh();});
 chrome.runtime.onInstalled.addListener(()=>void plan());
-chrome.runtime.onStartup.addListener(()=>void plan());
+chrome.runtime.onStartup.addListener(()=>void (async()=>{await plan();const s=await load();if(s.desktopShare)await syncDesktop(s);})());

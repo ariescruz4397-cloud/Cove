@@ -10,8 +10,8 @@ using System.Reflection;
 
 [assembly:AssemblyTitle("Cove")]
 [assembly:AssemblyProduct("Cove Desktop")]
-[assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("1.0.0.0")]
+[assembly:AssemblyVersion("1.1.0.0")]
+[assembly:AssemblyFileVersion("1.1.0.0")]
 
 namespace CoveDesktop {
     internal partial class Shell : Form {
@@ -29,6 +29,8 @@ namespace CoveDesktop {
         readonly Label headline = new Label(), detail = new Label(), location = new Label();
         readonly Button back, forward, refresh, home, settings, retry;
         readonly Timer deadline = new Timer {Interval=30000};
+        readonly Timer quotaTimer = new Timer {Interval=10000};
+        bool quotaBusy;
         WebView2 view;
         CoreWebView2 core;
         string server;
@@ -100,7 +102,8 @@ namespace CoveDesktop {
             screen.Controls.Add(retry,0,4);content.Controls.Add(screen);
             deadline.Tick+=delegate{deadline.Stop();if(loading){Problem("Connection timed out","Check your private network and server, then try again.");if(core!=null)core.Stop();}};
             Shown+=delegate{FitBar();server=Policy.Load(root);Connect();};
-            FormClosed+=delegate{generation++;deadline.Dispose();tip.Dispose();if(view!=null)view.Dispose();};
+            quotaTimer.Tick+=delegate{PaintQuota();};quotaTimer.Start();
+            FormClosed+=delegate{generation++;deadline.Dispose();quotaTimer.Dispose();tip.Dispose();if(view!=null)view.Dispose();};
 #if QA
             SetupTest();
 #endif
@@ -191,9 +194,9 @@ namespace CoveDesktop {
                     if(!e.IsSuccess || e.HttpStatusCode>=400 || !Policy.Local(server,core.Source)) {
                         Problem("Can’t reach Cove",e.HttpStatusCode>=400?"Server returned HTTP "+e.HttpStatusCode+". Check the address or try again.":"Connect to the private network and check the server address.");return;
                     }
-                    screen.Visible=false;web.Visible=true;web.Focus();location.Text=server;
+                    screen.Visible=false;web.Visible=true;web.Focus();location.Text=server;PaintQuota();
                 };
-                core.HistoryChanged+=(o,e)=>{if(id==generation)Buttons();};
+                core.HistoryChanged+=(o,e)=>{if(id==generation){Buttons();PaintQuota();}};
                 core.ProcessFailed+=(o,e)=>{if(id==generation && (e.ProcessFailedKind==CoreWebView2ProcessFailedKind.BrowserProcessExited ||
                     e.ProcessFailedKind==CoreWebView2ProcessFailedKind.RenderProcessExited))
                     Problem("Cove stopped responding","Try again to reconnect to your server.");};
@@ -208,6 +211,16 @@ namespace CoveDesktop {
             } catch(Exception) {
                 if(id==generation)Problem("Cove could not start","Check Microsoft Edge WebView2 Runtime and access to local app storage.");
             }
+        }
+        async void PaintQuota(){
+            if(quotaBusy||core==null||loading||failed||server!=QuotaData.Origin)return;
+            Uri u;if(!Uri.TryCreate(core.Source,UriKind.Absolute,out u)||!Policy.Local(server,core.Source)||u.AbsolutePath!="/cove/quotas")return;
+            quotaBusy=true;try{
+                var json=QuotaData.Read(root);var payload=json==null?"null":"\""+Convert.ToBase64String(QuotaData.Utf8.GetBytes(json))+"\"";
+                string code;using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("CoveQuotaPanel.js"))using(var reader=new StreamReader(stream))code=reader.ReadToEnd();
+                // No inbound native web messaging or host-object bridge. Guard exact origin and route again inside the script.
+                await core.ExecuteScriptAsync(code.Replace("/*PAYLOAD*/null",payload));
+            }catch{}finally{quotaBusy=false;}
         }
         void OfferExternal(string url,int id){
             if(!Policy.External(server,url))return;

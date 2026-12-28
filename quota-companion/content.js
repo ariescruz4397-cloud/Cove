@@ -18,7 +18,7 @@ function mount(){
  panel?.remove();panel=el('section','','card cqc-panel');panel.dataset.path=path;
  const head=el('div','','cqc-head');head.append(el('h2','Cove Quota Companion'),el('span','Installed · read-only','cqc-tag'));
  const settings=el('button','Configure quota dashboards','btn quiet');settings.type='button';settings.onclick=ev=>{if(ev.isTrusted&&onQuotas())void chrome.runtime.sendMessage({op:'options'});};
- head.append(settings);panel.append(head,el('p','Data stays in this browser. Google 1-day peak readings are not live remaining balances; Cloudflare has a daily usage meter.'));
+ head.append(settings);panel.append(head,el('p','Data stays in this browser unless Desktop sharing is enabled. Google 1-day peak readings are not live remaining balances; Cloudflare has a daily usage meter.'));
  const body=el('div');panel.append(body);target.append(panel);
  async function paint(){
  if(!onQuotas()||!body.isConnected)return;
