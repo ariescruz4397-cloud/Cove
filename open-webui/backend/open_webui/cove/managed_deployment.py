@@ -221,7 +221,7 @@ def _kill(proc):
         try:proc.wait(timeout=3)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
 
-def run_build(argv,archive,valid):
+def run_build(argv,archive,valid,report=None):
     if not valid():raise ValueError("Approval changed before build")
     proc=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=scope_env())
     out=0; logs=bytearray(); deadline=time.monotonic()+BUILD_SECONDS
@@ -231,6 +231,7 @@ def run_build(argv,archive,valid):
             pipes={proc.stdout:"out",proc.stderr:"err"}
             while pipes:
                 now=time.monotonic()
+                if now>deadline and report is not None:raise BuildFailed("Test/build deadline exceeded. Reduce the project workload and review again.")
                 if now>deadline or (now>=next_check and not valid()):
                     raise BuildFailed("Build cancelled, approval stale, or deadline exceeded")
                 if now>=next_check:next_check=now+.25
@@ -251,6 +252,7 @@ def run_build(argv,archive,valid):
         if not out:raise ValueError("Build produced no artifact")
     finally:
         _kill(proc)
+        if report is not None:report(bytes(logs))
         proc.stdout.close()
         proc.stderr.close()
 
@@ -382,6 +384,8 @@ class ManagedDeployer:
     """One build at a time, two live apps maximum. No durable false-running status."""
     def __init__(self,store):
         self.store=store;self.entries={};self.tickets={};self.lock=threading.RLock()
+        from .managed_checks import ProjectChecks
+        self.checks=ProjectChecks(self)
     @staticmethod
     def is_admin(user, owner):
         return (getattr(user,"id",None)==owner and getattr(user,"role",None)=="admin"
@@ -427,7 +431,7 @@ class ManagedDeployer:
             raise ValueError("Explicit active host-diagnostics consent is required for app metrics")
         key=(admin.id,pid)
         with self.lock:
-            if any(e["status"] in ("building","validating") or
+            if self.checks.running() or any(e["status"] in ("building","validating") or
                    (e.get("stopped") and e.get("task") and not e["task"].done())
                    for e in self.entries.values()):
                 raise ValueError("Another managed build is active")

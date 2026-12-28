@@ -29,6 +29,12 @@ FIELDS = {'version', 'runtime', 'summary', 'build', 'start', 'healthPath', 'acce
 
 # Instructions are informative only. The agent cannot approve the plan.
 AGENT_HINT = (
+    "[MacNAS Test / build] The coding sandbox may lack pip/npm. Save the project and direct the owner "
+    "to Test / build in Code for an approval-only offline check, independent of deployment. No deploy file needed. "
+    "For Python provide requirements.txt, backend/main.py and real pytest tests in backend/tests/test_*.py. "
+    "For Vite use frontend/index.html, frontend/package.json, build script vite build, exact cached versions only: "
+    "vite 6.4.6, react/react-dom 18.3.1, @vitejs/plugin-react 4.7.0, typescript 5.9.3, axios 1.23.0, recharts 2.15.4. "
+    "Do not claim checks ran without evidence. "
     "[Cove deployment workflow] If the user requests deploying or LAN access, prepare "
     "the actual project files, run available isolated tests, and create cove-deploy.json "
     "at the workspace root. Format: {\"version\":1,\"runtime\":\"python-fastapi\","
@@ -145,7 +151,7 @@ def _hash_file(path: Path, expected_size: int) -> str:
     return h.hexdigest()
 
 
-def reviewed_snapshot(store, owner: str, project_id: str) -> dict[str, Any]:
+def reviewed_snapshot(store, owner: str, project_id: str, *, test_only=False) -> dict[str, Any]:
     project = store.get_project(owner, project_id)
     if not project or project.get('mode') != 'code':
         raise FileNotFoundError('Owned coding workspace not found.')
@@ -189,9 +195,9 @@ def reviewed_snapshot(store, owner: str, project_id: str) -> dict[str, Any]:
         if total > MAX_BYTES:
             raise ValueError('Checkpoint exceeds the managed release size limit.')
         verified[name] = {'name': name, 'size': size, 'sha256': sha}
-    if PLAN not in verified or verified[PLAN]['size'] > MAX_PLAN_BYTES:
+    if not test_only and (PLAN not in verified or verified[PLAN]['size'] > MAX_PLAN_BYTES):
         raise ValueError('Ask Cove to prepare cove-deploy.json and save a deployment checkpoint first.')
-    if len(verified) < 2:
+    if not test_only and len(verified) < 2:
         raise ValueError('Save the project files alongside the deployment plan.')
     _inventory(base, verified)
     for name, row in verified.items():
@@ -206,6 +212,12 @@ def reviewed_snapshot(store, owner: str, project_id: str) -> dict[str, Any]:
     for name, row in verified.items():
         if _hash_file(confined_path(workspace, name, must_exist=True), row['size']) != row['sha256']:
             raise ValueError('Workspace changed. Save a fresh deployment checkpoint.')
+    if test_only:
+        # Never trust, require or execute a deployment proposal for a test.
+        payload = {'mode':'test-build', 'recipeVersion':1, 'projectId':project_id, 'revision':rev,
+                   'files':[verified[n] for n in sorted(verified)]}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        return {**payload, 'digest':digest, 'fileCount':len(verified), 'bytes':total}
     plan_raw = _bounded_read(base / PLAN, MAX_PLAN_BYTES)
     if hashlib.sha256(plan_raw).hexdigest() != verified[PLAN]['sha256']:
         raise ValueError('Deployment plan changed during review.')

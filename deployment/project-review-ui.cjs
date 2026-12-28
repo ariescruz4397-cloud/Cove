@@ -51,6 +51,8 @@ async function main(){
  const record={projectId:pid,digest:'b'.repeat(64),requestId:'c'.repeat(32),revision:'abcd1234',fileCount:2,bytes:1234,plan,
   files:['cove-deploy.json','main.py'].map(name=>({name,size:617,sha256:'e'.repeat(64)}))};
  let reject=false, sessions=0
+ let testOnly={status:'idle'},testOps=[],blocked=false
+ const testDecision={mode:'test-build',requestId:'f'.repeat(32),digest:'d'.repeat(64)}
  const worker={status:'idle',available:!!managed}
  const response=()=>({json:{review:chat.deploymentReview,managed:worker}})
  const p=await browser.newPage({viewport:{width,height:width>600?870:820},colorScheme:tone,serviceWorkers:'block'})
@@ -109,6 +111,24 @@ async function main(){
   if(key==='chats')return r.fulfill({json:{chats:[chat]}})
   if(key==='build')return r.fulfill({json:{chat,chats:[chat]}})
   if(key==='routing')return r.fulfill({json:{freeOnly:true,models:[],combos:[],providers:[]}})
+  if(key.startsWith('projects/'+pid+'/test-build/')){
+    assert.equal(role,'admin')
+    const req=r.request(), op=key.split('/').at(-1)
+    if(op==='status'){
+      assert.equal(req.method(),'GET')
+      if(testOnly.status==='building')testOnly={...testOnly,status:'passed',message:'Temporary output removed.',results:['pytest: 2 passed','Vite build · exit 0']}
+    }else{
+      assert.equal(req.method(),'POST')
+      assert.deepEqual(req.postDataJSON(),op==='review'?{}:testDecision)
+      testOps.push(op)
+      if(op==='review')testOnly={...testDecision,projectId:pid,revision:record.revision,bytes:1234,fileCount:2,runtime:'python-fastapi + Vite',
+        steps:['Install offline wheels and run pytest -q backend/tests.'],status:blocked?'blocked':'pending-review',
+        message:blocked?'Pin vite 6.4.6 and save again.':'Ready for one isolated run.'}
+      else if(op==='approve')testOnly.status='building'
+      else {assert.equal(op,'cancel');testOnly.status='cancelled'}
+    }
+    return r.fulfill({json:{check:testOnly}})
+  }
   if(key==='projects/'+pid+'/deployment/status')return r.fulfill({json:{managed:worker}})
   if(key.startsWith('projects/'+pid+'/')){
    if(local)return r.continue()
@@ -127,9 +147,42 @@ async function main(){
  await load()
  const review=btn('Review deployment')
  if(role!=='admin'){
+  assert.equal(await btn('Test / build · MacNAS').count(),0)
   assert.equal(await review.count(),0);assert.equal(await btn('Allow host diagnostics').count(),0)
  }else{
   await review.waitFor();assert.equal(await review.count(),1)
+  const testButton=btn('Test / build · MacNAS')
+  const modal=p.getByRole('dialog',{name:'Test / build only · MacNAS'})
+  const code=p.getByRole('textbox',{name:'Code request'})
+  await testButton.click()
+  await modal.getByText(/abcd1234/).waitFor()
+  await shot('test-review')
+  await btn('Cancel test').click()
+  await modal.getByText('cancelled',{exact:true}).waitFor()
+  await modal.getByRole('button',{name:'Close'}).click()
+  for(const phrase of ['run test here','run tests','run the tests here','test this project']){
+    blocked=phrase==='run test here'
+    await code.fill(phrase)
+    if(phrase==='run tests')await code.press('Control+Enter')
+    else await btn('Review MacNAS test and build').click()
+    if(blocked){
+      await modal.getByText(/Pin vite 6.4.6/).waitFor()
+      assert.equal(await btn('Approve test / build once').count(),0)
+    }else{
+      await btn('Approve test / build once').waitFor()
+      if(phrase==='test this project'){
+        await btn('Approve test / build once').click()
+        await modal.getByText(/Vite build · exit 0/).waitFor()
+        await shot('test-result')
+      }
+    }
+    await modal.getByRole('button',{name:'Close'}).click()
+  }
+  assert.deepEqual(testOps,['review','cancel','review','review','review','review','approve'])
+  assert.equal(ops.length,0)
+  await code.fill('Fix the tests and explain your changes')
+  assert.equal(await btn('Review MacNAS test and build').count(),0)
+  await code.fill('')
   confirm(false);await btn('Allow host diagnostics').click();assert.equal(ops.length,0)
   confirm(true);await btn('Allow host diagnostics').click()
   await btn('Turn off host diagnostics').click();await btn('Allow host diagnostics').waitFor()

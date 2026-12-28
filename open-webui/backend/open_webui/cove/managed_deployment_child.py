@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -42,10 +43,21 @@ def lock_down():
     resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
 
 def run(argv, cwd, stage, env=None):
-    log = WORK / "build.log"
     print("stage: " + stage, file=sys.stderr, flush=True)
-    with log.open("wb") as f:
-        p = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=240)
+    # Do not open a project-replaceable log path or forward arbitrary output.
+    with tempfile.TemporaryFile(dir=WORK) as f:
+        try:
+            p = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=240)
+        except subprocess.TimeoutExpired:
+            print("result: "+stage+" timeout", file=sys.stderr, flush=True)
+            raise
+        print("result: "+stage+" exit "+str(p.returncode), file=sys.stderr, flush=True)
+        if stage == "backend tests":
+            f.seek(max(0, os.fstat(f.fileno()).st_size-2048))
+            summary = f.read(2048).decode("ascii","ignore").splitlines()
+            if summary:
+                for n, label in re.findall(r"\b([0-9]{1,6}) (passed|failed|skipped|errors?|xfailed|xpassed)\b",summary[-1])[:6]:
+                    print("pytest: "+n+" "+label, file=sys.stderr, flush=True)
     if p.returncode:
         raise RuntimeError(stage + " failed (exit " + str(p.returncode) + ")")
 
@@ -87,6 +99,8 @@ def build(config):
         run(["/tools/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "backend/tests"],
             src, "backend tests", env)
     frontend = src / "frontend"
+    if "testVite" in config and config["testVite"] != (frontend / "package.json").is_file():
+        raise RuntimeError("Reviewed frontend step changed during tests")
     if (frontend / "package.json").is_file():
         # npm scripts may execute project code ONLY inside the isolated build sandbox.
         cache = WORK / "npm-cache"

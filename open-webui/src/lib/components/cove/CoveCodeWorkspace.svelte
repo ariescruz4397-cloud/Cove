@@ -72,6 +72,47 @@
 	let dialogMeta = '';
 	let actionError = '';
 
+	// A complete test-only request bypasses the model picker and Code transport.
+	$: testIntent = /^(?:please\s+)?(?:run\s+(?:the\s+)?(?:project\s+)?tests?(?:\s+(?:here|on macnas|for this project))?|test (?:this|the) project|test (?:and|&) build(?: this project)?)[.!?]?$/i.test(text.trim());
+	let check: any = null;
+	let checkOpen = false, checking = false, checkError = '';
+	let checkVersion = 0, checkTimer: ReturnType<typeof setTimeout> | null = null;
+	function resetCheck() {
+		checkVersion++;
+		if (checkTimer) clearTimeout(checkTimer);
+		check = null; checkOpen = false; checking = false; checkError = '';
+	}
+	async function testBuild(action: 'review' | 'approve' | 'cancel' | 'status') {
+		const id = current?.id;
+		if (!id || !canManage) {
+			actionError = 'Select a saved Code project as its administrator to test on MacNAS. No model request was sent.';
+			showCoveToast(actionError);
+			return;
+		}
+		if (checking || (action !== 'status' && action !== 'cancel' && manageLocked)) return;
+		const version = ++checkVersion;
+		if (checkTimer) clearTimeout(checkTimer);
+		const post = action !== 'status';
+		const record = check;
+		if (post) { checkOpen = true; checking = true; }
+		if (action === 'review') check = null;
+		checkError = '';
+		try {
+			const result = await coveApi('/projects/' + encodeURIComponent(id) + '/test-build/' + action,
+				post ? {method:'POST', body: action === 'review' ? {} :
+					{mode:'test-build', digest:record.digest, requestId:record.requestId}} : {});
+			if (destroyed || current?.id !== id || version !== checkVersion || !canManage) return;
+			check = result.check;
+			if (check?.status === 'building') checkTimer = setTimeout(() => testBuild('status'), 1800);
+		} catch (e) {
+			if (version !== checkVersion || destroyed) return;
+			checkError = extractCoveErrorMessage(e);
+			if (post) check = null;
+		} finally {
+			if (version === checkVersion) checking = false;
+		}
+	}
+
 	let deploymentAction = false;
 	let deploymentView: any = null;
 	let reviewError = '';
@@ -85,11 +126,13 @@
 	$: releaseStatus = current?.deploymentReview?.status;
 	$: if (canManage && current.id !== managedProject) {
 		managedProject = current.id;
+		resetCheck(); void testBuild('status');
 		managed = null;
 		void refreshManaged(current.id);
 	}
 	$: if (!canManage && managedProject) {
 		managedProject = '';
+		resetCheck();
 		managed = null;
 		managedVersion++;
 		if (managedTimer) clearTimeout(managedTimer);
@@ -337,6 +380,11 @@
 	async function sendCode() {
 		if (busy || projectOpening || deletingProject || deletionTarget) return;
 		actionError = '';
+		if (testIntent) {
+			if (uploads.length) { showCoveToast('Testing uses only saved files. Remove attachments or save a new checkpoint first.'); return; }
+			await testBuild('review');
+			return;
+		}
 		if (!engineAvailable) {
 			actionError = engineDisabledReason;
 			return;
@@ -615,6 +663,7 @@
 
 	onDestroy(() => {
 		destroyed = true;
+		resetCheck();
 		managedVersion++;
 		if (managedTimer) clearTimeout(managedTimer);
 		onBusyChange(false);
@@ -746,13 +795,16 @@
 								{#if busy}
 									<button class="send-btn stop" type="button" disabled={!current?.id} aria-label="Stop build" title="Stop build and retain checkpoint" on:click={stopBuild}>■</button>
 								{:else}
-									<button class="send-btn" type="button" disabled={projectOpening || !text.trim() || !profiles.some(p => p.profile === profile) || !engineAvailable} aria-label={'Send to ' + engineLabel(engine)} title="Send (Ctrl+Enter)" on:click={sendCode}>↑</button>
+									<button class="send-btn" type="button" disabled={projectOpening || !text.trim() || checking || (!testIntent && (!profiles.some(p => p.profile === profile) || !engineAvailable))} aria-label={testIntent ? 'Review MacNAS test and build' : 'Send to ' + engineLabel(engine)} title="Send (Ctrl+Enter)" on:click={sendCode}>↑</button>
 								{/if}
 							</div>
 						</div>
 
 						{#if canManage}
 							<div class="project-access">
+								<button class="work-btn primary compact" type="button" disabled={checking || (manageLocked && check?.status !== 'building')}
+									on:click={() => check && check.status !== 'idle' ? (checkOpen = true) : testBuild('review')}>Test / build · MacNAS</button>
+								{#if check && check.status !== 'idle'}<span role="status">Test only · {check.status}</span>{/if}
 								<button class="work-btn compact" type="button" disabled={manageLocked}
 									aria-pressed={!!current.hostDiagnosticsEnabled} on:click={hostDiagnosticsPreference}>
 									{current.hostDiagnosticsEnabled ? 'Turn off host diagnostics' : 'Allow host diagnostics'}
@@ -877,6 +929,36 @@
 			</div>
 		</div>
 	{/if}
+	{#if canManage && checkOpen}
+		<dialog class="delete-dialog release-dialog" use:openDeleteDialog aria-labelledby="test-title"
+			on:cancel={(e) => { e.preventDefault(); checkOpen = false; }}>
+			<h2 id="test-title">Test / build only · MacNAS</h2>
+			<p><strong>{current.title}</strong> · Saved files only. No model call, publication or host diagnostics.</p>
+			{#if checkError}<p role="alert">{checkError}</p>{/if}
+			{#if checking}<p role="status">Checking request…</p>{/if}
+			{#if check?.revision}
+				<p>Checkpoint <code>{check.revision}</code> · {check.fileCount} files · {check.bytes} bytes<br/>
+					{check.runtime} · SHA-256 <code>{check.digest}</code></p>
+				{#each check.steps || [] as step}<p>{step}</p>{/each}
+				{#if check.status === 'pending-review'}<p>Approve one isolated run of this checkpoint within 5 minutes. Project tests and build code run offline. Temporary outputs are discarded.</p>{/if}
+				<p role="status"><strong>{check.status}</strong> · {check.message}</p>
+				{#if check.results?.length}<pre>{check.results.join('\n')}</pre>{/if}
+			{/if}
+			<div class="saved-build-actions">
+				<button class="work-btn" on:click={() => checkOpen = false}>Close</button>
+				{#if !checkError && check?.status === 'pending-review'}
+					<button class="work-btn primary" disabled={checking || manageLocked} on:click={() => testBuild('approve')}>Approve test / build once</button>
+				{/if}
+				{#if ['pending-review','building'].includes(check?.status)}
+					<button class="work-btn" disabled={checking} on:click={() => testBuild('cancel')}>Cancel test</button>
+				{:else}
+					<button class="work-btn" disabled={checking || manageLocked} on:click={() => testBuild('review')}>Review latest checkpoint</button>
+				{/if}
+				{#if checkError}<button class="work-btn" disabled={checking} on:click={() => testBuild('status')}>Refresh status</button>{/if}
+			</div>
+		</dialog>
+	{/if}
+
 	{#if canManage && deploymentView && current.id === deploymentView.projectId}
 		{@const record = deploymentView}
 		<dialog class="delete-dialog release-dialog" use:openDeleteDialog aria-labelledby="release-title"

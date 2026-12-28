@@ -130,6 +130,145 @@ class DiagnosticAPI(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(e['task'],15)
         self.assertFalse(e['runtime'].alive())
 
+    @unittest.skipUnless(os.getenv("COVE_MANAGED_QA")=="1", "requires disposable managed host")
+    async def test_check_only(self):
+        import json
+        from test_managed_linux import fixture, TEST
+        from open_webui.cove import managed_deployment as worker
+        self.client.headers["Origin"]=os.environ["COVE_DEPLOY_PUBLIC_ORIGIN"]
+        router=sys.modules['open_webui.routers.cove']
+        role=self.enterContext(patch.object(router,'_lookup_managed_admin',AsyncMock(return_value=self.user)))
+        readings=self.enterContext(patch.object(router,'collect_host_diagnostics',AsyncMock(side_effect=AssertionError)))
+        owner=self.user.id
+        manager=router._managed_deployer(self.orch)
+        base=lambda pid:f'projects/{pid}/test-build/'
+        async def post(pid,action,body=None,status=200,headers=None):
+            res=await self.client.post(base(pid)+action,json={} if body is None else body,headers=headers)
+            self.assertEqual(res.status_code,status,res.text[:250])
+            if status==200:return res.json()['check']
+        def args(r):return {k:r[k] for k in ('digest','mode','requestId')}
+        async def wait(pid):
+            r=manager.checks.records[owner,pid]
+            await asyncio.wait_for(asyncio.shield(r['task']),130)
+            res=await self.client.get(base(pid)+'status')
+            self.assertEqual(res.status_code,200)
+            self.assertEqual(res.headers.get('cache-control'),'no-store')
+            self.assertFalse(manager.entries or manager.tickets)
+            self.assertFalse(list(self.store.root.glob('cove-managed-*')))
+            return res.json()['check']
+        pid=fixture(self.store,owner,host=True,req='fastapi\nuvicorn[standard]\nsqlmodel\npsutil\nhttpx\npydantic\nstarlette\n',
+                    test=TEST+'\nimport psutil, sqlmodel\ndef test_stack(): assert psutil.Process().pid>0\n')
+        w=self.store.workspace_dir(owner,pid)
+        seed=Path(os.environ['COVE_QA_PINNED_SEED'])
+        pkg=json.loads((seed/'package.json').read_text())
+        pkg['scripts']={'build':'vite build','postinstall':'exit 66'}
+        f=w/'frontend'
+        (f/'package.json').write_text(json.dumps({**pkg,'dependencies':{'vite':'^5.2.10','react':'^18.2.0'}}))
+        self.store.save_checkpoint(owner,pid)
+        self.user.role='user'
+        await post(pid,'review',status=403)
+        self.user.role='admin'
+        self.user.id='other'
+        await post(pid,'review',status=404)
+        self.user.id=owner
+        await post(pid,'review',status=403,headers={'Sec-Fetch-Site':'cross-site'})
+        await post(pid,'review',status=403,headers={'Origin':'null'})
+        await post(pid,'review',status=403,headers={'Origin':'https://private.invalid'})
+        self.orch._project_busy[pid]=True
+        await post(pid,'review',status=409)
+        self.orch._project_busy.pop(pid)
+        blocked=await post(pid,'review')
+        self.assertEqual(blocked['status'],'blocked')
+        self.assertIn('vite 6.4.6',blocked['message'])
+        await post(pid,'approve',args(blocked),409)
+        (f/'package.json').write_text(json.dumps(pkg))
+        (f/'index.html').write_text('<div id="root"></div><script type="module" src="./main.tsx"></script>')
+        (f/'vite.config.js').write_text("import react from '@vitejs/plugin-react';export default {plugins:[react()]}")
+        (f/'main.tsx').write_text("import React from 'react';import {createRoot} from 'react-dom/client';import axios from 'axios';import {LineChart} from 'recharts';axios.get('./api/overview').then(()=>createRoot(document.getElementById('root')!).render(<LineChart width={100} height={80}/>));")
+        self.store.save_checkpoint(owner,pid)
+        deployment=(await self.client.post(f'projects/{pid}/deployment/review',json={})).json()['review']
+        record=await post(pid,'review')
+        self.assertEqual(record['status'],'pending-review',record)
+        self.assertNotEqual(deployment['digest'],record['digest'])
+        token=args(record)
+        await post(pid,'approve',{**token,'mode':'deployment'},422)
+        await post(pid,'approve',{**token,'managed':True},422)
+        await post(pid,'approve',{**token,'digest':deployment['digest']},409)
+        await post(pid,'approve',token,403,{'Sec-Fetch-Site':'same-site'})
+        self.assertGreaterEqual((await self.client.post(f'projects/{pid}/deployment/approve',json=token)).status_code,400)
+        manager.checks.records[owner,pid]['expires']=0
+        await post(pid,'approve',token,409)
+        token=args(await post(pid,'review'))
+        await post(pid,'cancel',token)
+        await post(pid,'approve',token,409)
+        token=args(await post(pid,'review'))
+        other=fixture(self.store,owner,runtime='static',vite=False)
+        other_token=args(await post(other,'review'))
+        await post(other,'approve',token,409)
+        self.assertEqual((await post(pid,'approve',token))['status'],'building')
+        await post(pid,'approve',token,409)
+        await post(other,'approve',other_token,409)
+        result=await wait(pid)
+        print('TEST-ONLY full-stack',result['status'],result['results'],flush=True)
+        self.assertEqual(result['status'],'passed',result)
+        self.assertIn('pytest: 2 passed',result['results'])
+        self.assertIn('Vite build · exit 0',result['results'])
+        self.assertEqual(self.store.get_project(owner,pid)['deploymentReview']['status'],'pending-review')
+        await post(pid,'approve',token,409)
+        await post(other,'approve',other_token)
+        self.assertEqual((await wait(other))['status'],'passed')
+        self.assertGreaterEqual((await self.client.post(f'projects/{other}/deployment/session',json={})).status_code,400)
+        (w/'cove-deploy.json').unlink()
+        (w/'backend/tests/test_app.py').write_text("def test_bad(): assert False, 'private-synthetic-marker'\n")
+        self.store.save_checkpoint(owner,pid)
+        token=args(await post(pid,'review'))
+        await post(pid,'approve',token)
+        result=await wait(pid)
+        self.assertEqual(result['status'],'failed')
+        self.assertIn('pytest · exit 1',result['results'])
+        self.assertNotIn('private-synthetic-marker',str(result))
+        for code, evidence in [
+            ("def test_skip():\n import pytest;pytest.skip('fixture')\n", "pytest: 1 skipped"),
+            ("def test_drift():\n import os;os.remove('frontend/package.json')\n", "pytest: 1 passed"),
+        ]:
+            (w/'backend/tests/test_app.py').write_text(code)
+            self.store.save_checkpoint(owner,pid)
+            token=args(await post(pid,'review'))
+            await post(pid,'approve',token)
+            result=await wait(pid)
+            self.assertEqual(result['status'],'failed',result)
+            self.assertIn(evidence,result['results'])
+            self.assertTrue((f/'package.json').is_file())
+        (w/'backend/tests/test_app.py').write_text("def test_sleep():\n import time;time.sleep(50)\n")
+        self.store.save_checkpoint(owner,pid)
+        token=args(await post(pid,'review'))
+        await post(pid,'approve',token)
+        await asyncio.sleep(1)
+        await post(pid,'cancel',token)
+        self.assertEqual((await wait(pid))['status'],'cancelled')
+        token=args(await post(pid,'review'))
+        role.return_value=NS(id=owner,role='user')
+        await post(pid,'approve',token)
+        self.assertEqual((await wait(pid))['status'],'cancelled')
+        role.return_value=self.user
+        with patch.object(worker,'BUILD_SECONDS',0.3):
+            token=args(await post(pid,'review'))
+            await post(pid,'approve',token)
+            expired=await wait(pid)
+            self.assertEqual(expired['status'],'failed')
+            self.assertIn('deadline',expired['message'])
+        token=args(await post(pid,'review'))
+        (w/'backend/main.py').write_text('drift')
+        await post(pid,'approve',token,409)
+        self.store.save_checkpoint(owner,pid)
+        token=args(await post(pid,'review'))
+        (w/'backend/main.py').write_text('new revision')
+        self.store.save_checkpoint(owner,pid)
+        await post(pid,'approve',token,409)
+        readings.assert_not_called()
+        self.adapter.validate_route.assert_not_called()
+        self.runner.run_engine_job.assert_not_called()
+
     async def test_auth_before_routing(self):
         del os.environ['COVE_ENABLE_HOST_DIAGNOSTICS']
         await self.post(expected=422)

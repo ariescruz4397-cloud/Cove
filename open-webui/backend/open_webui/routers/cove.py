@@ -764,6 +764,63 @@ async def set_host_diagnostics(project_id: str, body: HostDiagnosticsPreference,
     return {'chat': project}
 
 
+def _check_mutation(request: Request):
+    import os
+    _project_mutation(request)
+    trusted = os.getenv("COVE_DEPLOY_PUBLIC_ORIGIN","").rstrip("/")
+    if request.headers.get("origin") not in (trusted, "http://127.0.0.1:4274", "http://localhost:4274"):
+        raise HTTPException(403, "Open the trusted MacNAS Cove workspace to test this checkpoint.")
+
+
+class TestBuildDecision(DeploymentDecision):
+    mode: str = Field(pattern=r'^test-build$')
+
+
+def _check_access(orch, user, project_id, idle=False):
+    if not ManagedDeployer.is_admin(user, user.id):
+        raise HTTPException(403, 'Active administrator required.')
+    if idle:
+        _owned_idle_code(orch, user, project_id)
+    elif (orch.store.get_project(user.id, project_id) or {}).get('mode') != 'code':
+        raise HTTPException(404, 'Owned Code workspace not found.')
+    return _managed_deployer(orch).checks
+
+
+@router.get('/projects/{project_id}/test-build/status')
+async def test_build_status(project_id: str, response: Response, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    response.headers['Cache-Control'] = 'no-store'
+    return {'check': _check_access(orch,user,project_id).status(user.id,project_id)}
+
+
+@router.post('/projects/{project_id}/test-build/review', dependencies=[Depends(_check_mutation)])
+async def test_build_review(project_id: str, body: ProjectMutation, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    checks = _check_access(orch,user,project_id,True)
+    try:
+        return {'check': await checks.review(user.id,project_id)}
+    except (OSError,UnicodeError,TypeError,RecursionError):
+        raise HTTPException(409, 'Cannot verify these files. Save a clean checkpoint and check the managed cache.') from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)[:350]) from None
+
+
+@router.post('/projects/{project_id}/test-build/approve', dependencies=[Depends(_check_mutation)])
+async def approve_test_build(project_id: str, body: TestBuildDecision, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    checks = _check_access(orch,user,project_id,True)
+    try:
+        return {'check': await checks.approve(user.id,project_id,body,_lookup_managed_admin)}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.post('/projects/{project_id}/test-build/cancel', dependencies=[Depends(_check_mutation)])
+async def cancel_test_build(project_id: str, body: TestBuildDecision, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    checks = _check_access(orch,user,project_id)
+    try:
+        return {'check': checks.decide(user.id,project_id,body,False,_lookup_managed_admin)}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
 @router.post('/projects/{project_id}/deployment/review', dependencies=[Depends(_project_mutation)])
 async def review_deployment(project_id: str, body: ProjectMutation, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
