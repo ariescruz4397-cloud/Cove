@@ -28,8 +28,10 @@ $('captureDashboard').onclick=async()=>{try{
 }catch(e){status(e.message||'Could not use this dashboard. Select its Usage or Rate limits page and retry.');}};
 
 function el(tag,text){const x=document.createElement(tag);if(text)x.textContent=text;return x}
+let desktopEnabled=false;
 async function render(){const s=await msg({op:'settings'});if(s.error){status(s.error);return;}
-$('desktopShare').textContent=s.desktopShare?'Disable desktop sharing':'Enable desktop sharing';
+desktopEnabled=s.desktopShare===true;
+$('desktopShare').textContent=desktopEnabled?'Disable desktop sharing':'Enable desktop sharing';
 const root=$('accounts');root.replaceChildren();
 for(const a of s.accounts){const box=el('article'),header=el('strong',a.label+' · '+a.provider),detail=el('small',a.paused?'Paused: '+(a.error||'manual pause'):a.auto?'Automatic refresh enabled':'One-click only');const actions=el('div'),refresh=el('button','Refresh now'),toggle=el('button',a.auto&&!a.paused?'Turn off automatic refresh':'Enable automatic refresh'),remove=el('button','Remove mapping');
 refresh.onclick=async()=>{refresh.disabled=true;status('Reading the selected provider dashboard…');const r=await msg({op:'refresh',id:a.id});status(r.error||'Refresh finished.');await render();};toggle.onclick=async()=>{const r=await msg({op:'toggle',id:a.id,auto:!(a.auto&&!a.paused)});status(r.error||'Refresh preference saved.');await render();};remove.onclick=async()=>{if(confirm('Remove this dashboard mapping and its locally stored snapshot?')){await msg({op:'remove',id:a.id});await render();}};
@@ -38,5 +40,15 @@ actions.append(refresh,toggle,remove);box.append(header);if(a.provider==='google
 $('form').onsubmit=async ev=>{ev.preventDefault();try{const account=C.config({provider:provider.value,label:$('label').value,url:$('url').value,projectName:$('project').value,auto:$('auto').checked});
 const allowed=await chrome.permissions.request({origins:[C.HOSTS[account.provider]]});if(!allowed){status('Permission was declined. No mapping saved.');return;}
 const r=await msg({op:'put',account});if(r.error){status(r.error);return;}status('Mapping saved. Click Refresh now to verify it.');$('form').reset();provider.onchange();await render();}catch(e){status(e.message||'Could not save mapping.');}};
-$('desktopShare').onclick=async()=>{try{const s=await msg({op:'settings'});const enabled=!s.desktopShare;if(enabled&&!await chrome.permissions.request({permissions:['nativeMessaging']})){ $('desktopStatus').textContent='Desktop sharing permission declined.';return;}const res=await msg({op:'desktopShare',enabled});$('desktopStatus').textContent=res.error||(enabled?'Local sharing enabled.':'Local sharing disabled.');await render();}catch{$('desktopStatus').textContent='Unable to update desktop sharing.';}};
+$('desktopShare').onclick=async()=>{
+ const button=$('desktopShare'),out=$('desktopStatus'),enabled=!desktopEnabled;
+ button.disabled=true;
+ try{
+  // Chrome requires a user gesture. No async settings read before request().
+  if(enabled&&!await chrome.permissions.request({permissions:['nativeMessaging']})){out.textContent='Desktop sharing permission declined.';return;}
+  const result=await msg({op:'desktopShare',enabled});
+  out.textContent=result.error||(enabled?'Local sharing enabled.':'Local sharing disabled.');
+  await render();
+ }catch{out.textContent='Unable to update desktop sharing.';}finally{button.disabled=false;}
+};
 render();

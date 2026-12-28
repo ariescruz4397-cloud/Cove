@@ -14,3 +14,7 @@ Version 1.1.5: adds the exact MacNAS private HTTPS origin, preserves loopback po
 Version 1.1.4: Google quota rows follow the current Cove free-only ready model catalog. Cloudflare remains a shared account allocation. Catalog reads use the browser's existing same-origin session and never collect authentication data. If the catalog cannot be verified, quota rows are hidden.
 
 Version 1.1.6: optional local Windows Desktop quota sharing using the verified native bridge. No browser profile, cookies, tokens, provider URLs or project IDs are shared. Chrome settings require an explicit permission and opt-in. Shared projection expires after 20 minutes without bridge contact.
+
+Use the paired Windows package. Back up the unpacked extension and replace its files in the same folder, then reload the same ID at chrome://extensions. Follow the desktop README to register the host for that ID. Use Companion Options to opt in and grant the optional Native Messaging permission. Keep the same Windows login and use only one sharing Chrome profile. Mapping numbers follow each provider's order. Nicknames stay in Chrome. The shared data is available to that Windows login across eligible Cove sessions. Do not use sharing on a shared login.
+
+Turn off sharing before revoking the permission or unregistering. Expiry hides readings without deleting the local file. The desktop registration script with -Unregister removes its registration and snapshot. Use Chrome to refresh dashboard readings. The desktop uses its own Cove session to check model eligibility.

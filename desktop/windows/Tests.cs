@@ -8,7 +8,52 @@ using Microsoft.Web.WebView2.Core;
 namespace CoveDesktop {
     internal partial class Shell {
         const string Fixture="https://192.168.77.17:8445";
-        int documents;
+        int documents, catalogCalls;
+        bool catalogFail;
+        const string Catalog = "{\"freeOnly\":true,\"models\":[{\"provider\":\"google\",\"model\":\"relay/gemini-3.5-flash-lite\",\"free\":true,\"ready\":true},{\"provider\":\"google\",\"model\":\"gemini-hidden\",\"free\":true,\"ready\":false},{\"provider\":\"google\",\"model\":\"gemini-premium\",\"free\":false,\"ready\":true},{\"provider\":\"cloudflare\",\"model\":\"fixture\",\"free\":true,\"ready\":true}]}";
+        async Task<string> Panel(string expected) {
+            for(int i=0;i<80;i++){
+                var text=await core.ExecuteScriptAsync("document.querySelector('#cove-desktop-shared-quota')?.innerText || ''");
+                if(text.Contains(expected))return text;
+                await Task.Delay(100);
+            }
+            throw new Exception("Panel timeout: "+expected);
+        }
+        async Task QuotaFlow(string file){
+            quotaTimer.Stop();
+            var dir=Directory.CreateDirectory(Path.Combine(root,"QuotaBridge")).FullName;
+            var snapshot=Path.Combine(dir,"snapshot.json");
+            var raw=File.ReadAllText(file);
+            File.WriteAllText(snapshot,raw);
+            core.Navigate(Fixture+"/cove/quotas");
+            await Until(()=>!loading && core.Source==Fixture+"/cove/quotas","wrong origin");
+            Check(catalogCalls==0 && await core.ExecuteScriptAsync("!!document.querySelector('#cove-desktop-shared-quota')")=="false","wrong origin");
+            server=QuotaData.Origin;Connect();
+            await Until(()=>!loading && core!=null && core.DocumentTitle=="Synthetic sign in","fixture origin");
+            Check(catalogCalls==0,"wrong path");
+            core.Navigate(server+"/cove/quotas");
+            await Until(()=>!loading && core.Source==server+"/cove/quotas","quotas");
+            string result=await Panel("Gemini 3.5 Flash Lite");
+            Check(!result.Contains("Hidden")&&!result.Contains("Premium")&&!result.Contains("secret"),"exact model gate");
+            Check(result.Contains("1 / 15")&&result.Contains("neurons used")&&result.Contains("~")&&result.Contains("stale")&&result.Contains("Paused")&&result.Contains("previous UTC"),"readings and labels");
+            Console.WriteLine("PASS WebView2 panel, exact origin/route/catalog, Google, Cloudflare, stale, reset and paused");
+            catalogFail=true;PaintQuota();
+            Check(!(await Panel("readings hidden")).Contains("Gemini"),"401 gate");
+            catalogFail=false;
+            var serializer=new System.Web.Script.Serialization.JavaScriptSerializer();
+            var empty=serializer.Deserialize<System.Collections.Generic.Dictionary<string,object>>(raw);
+            empty["accounts"]=new object[0];
+            File.WriteAllText(snapshot,serializer.Serialize(empty));PaintQuota();
+            Check(!(await Panel("No shared dashboard readings")).Contains("neurons used"),"empty mappings");
+            File.Delete(snapshot);PaintQuota();await Panel("snapshots unavailable");
+            File.WriteAllText(snapshot,raw);PaintQuota();await Panel("Gemini");
+            var stale=System.Text.RegularExpressions.Regex.Replace(raw,@"(?<="":)\d{13}", "1000000000000");
+            File.WriteAllText(snapshot,stale);PaintQuota();await Task.Delay(200);
+            await Panel("snapshots unavailable");
+            File.WriteAllText(snapshot,raw);PaintQuota();await Panel("Gemini");
+            File.Delete(snapshot);PaintQuota();await Panel("snapshots unavailable");
+            Console.WriteLine("PASS unauthorized, empty mappings, missing, expired, restored and removed snapshot");
+        }
         static void Check(bool condition, string name) {
             if(!condition)throw new Exception(name);
         }
@@ -60,6 +105,8 @@ namespace CoveDesktop {
                     await Until(()=>denied,"blocked");
                     Check(Policy.Local(server,core.Source),"nonlocal navigation");
                     Console.WriteLine("PASS same-origin Code path, back, forward, home and blocked foreign navigation");
+                    var file=Environment.GetEnvironmentVariable("COVE_QUOTA_QA_FIXTURE");
+                    if(!String.IsNullOrEmpty(file))await QuotaFlow(file);
                 } catch(Exception ex) {
                     Console.WriteLine("FAIL "+ex.Message+" "+detail.Text);
                     Environment.ExitCode=1;
@@ -73,12 +120,16 @@ namespace CoveDesktop {
         void TestNetwork(CoreWebView2Environment env) {
             core.WebResourceRequested+=(o,e)=>{
                 if(e.Response!=null)return;
-                if(!Policy.Local(Fixture,e.Request.Uri) || e.ResourceContext!=CoreWebView2WebResourceContext.Document){
+                if(e.Request.Uri==QuotaData.Origin+"/api/v1/cove/routing" && e.Request.Method=="GET"){
+                    catalogCalls++;
+                    e.Response=env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(Catalog)),catalogFail?401:200,"Fixture","Content-Type: application/json\r\nCache-Control: no-store");return;
+                }
+                if(!Policy.Local(server,e.Request.Uri) || e.ResourceContext!=CoreWebView2WebResourceContext.Document){
                     e.Response=env.CreateWebResourceResponse(null,403,"Blocked","");return;
                 }
                 int status=(++documents==1)?503:200;
                 string title=e.Request.Uri.EndsWith("/code")?"Synthetic Code":"Synthetic sign in";
-                string html="<!doctype html><title>"+title+"</title><main>"+title+"</main>";
+                string html="<!doctype html><title>"+title+"</title><main id='cove-main' aria-label='Quotas'><div id='cove-quota-companion-slot'></div>"+title+"</main>";
                 e.Response=env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(html)),status,status==200?"OK":"Offline","Content-Type: text/html\r\nCache-Control: no-store");
             };
         }

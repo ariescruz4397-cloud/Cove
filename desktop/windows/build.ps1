@@ -1,4 +1,5 @@
-param([switch]$FetchSdk,[switch]$Test)
+param([switch]$FetchSdk,[switch]$Test,[switch]$BridgeQA)
+if($BridgeQA){$Test=$true}
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../qa-private'))
 $zip=Join-Path $root WebView2.zip
@@ -29,9 +30,15 @@ $flags=@('/target:winexe')
 if($Test){$flags=@('/target:exe','/define:QA'); $extra=@("$PSScriptRoot\Tests.cs")}
 Invoke-CoveCompiler @flags "/win32icon:$root\Cove.ico" "/win32manifest:$PSScriptRoot\Cove.manifest" "/out:$out\Cove.exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/resource:$PSScriptRoot\QuotaPanel.js,CoveQuotaPanel.js" "/r:$out\$core" "/r:$out\$forms" "$PSScriptRoot\Cove.cs" "$PSScriptRoot\Policy.cs" "$PSScriptRoot\QuotaData.cs" @extra
 if($Test){
+    Invoke-CoveCompiler /target:exe /define:QA /r:System.Web.Extensions.dll "/out:$out\QuotaBridgeFixture.exe" "$PSScriptRoot\QuotaBridgeHost.cs" "$PSScriptRoot\QuotaData.cs"
     Invoke-CoveCompiler /target:exe /r:System.Web.Extensions.dll "/out:$out\QuotaDataTests.exe" "$PSScriptRoot\QuotaDataTests.cs" "$PSScriptRoot\QuotaData.cs"
     & "$out\QuotaDataTests.exe"
     if($LASTEXITCODE){throw 'Quota bridge QA failed'}
+    if($BridgeQA){
+        & node "$PSScriptRoot\BridgeFixture.cjs" $out
+        if($LASTEXITCODE){throw 'Browser to native QA failed'}
+        $env:COVE_QUOTA_QA_FIXTURE=Join-Path $out 'fixture.json'
+    }else{$env:COVE_QUOTA_QA_FIXTURE=$null}
     & "$out\Cove.exe"
     if($LASTEXITCODE){throw 'Cove QA failed'}
 } else {
