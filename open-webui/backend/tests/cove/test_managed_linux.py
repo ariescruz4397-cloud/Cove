@@ -15,12 +15,29 @@ from _managed_linux import managed_deployment as md
 from _managed_linux.deploy_requests import review, approve, cancel
 from _managed_linux.store import CoveWorkspaceStore
 
-APP = """from fastapi import FastAPI
+# Never silently fall back to the retired Vite 5 seed in opt-in QA.
+QA_VITE = '6.4.6'
+
+
+def checked_vite(lock=None):
+    if os.getenv('COVE_QA_VITE_VERSION', QA_VITE) != QA_VITE:
+        raise ValueError('Use the audited Vite QA version')
+    if lock is not None:
+        packages = json.loads(lock)['packages']
+        versions = {row.get('version') for name, row in packages.items()
+                    if name.endswith('node_modules/vite')}
+        if versions != {QA_VITE}:
+            raise ValueError('Use the audited Vite lockfile')
+    return QA_VITE
+
+
+APP = """import os
+from fastapi import FastAPI
 app = FastAPI()
 @app.get('/health')
 def health(): return {'healthy':True}
 @app.get('/api/overview')
-def overview(): return {'label':'QA verified','count':7}
+def overview(): return {'label':'QA verified','count':7,'runtime_tmp':os.environ.get('TMPDIR')}
 """
 TEST = """import os, socket
 from pathlib import Path
@@ -36,6 +53,10 @@ def test_isolated():
     assert 'COVE_QA_CANARY' not in os.environ
     assert os.environ.get('TMPDIR') == '/work/tmp'
     assert Path('/work/tmp').is_dir()
+    assert Path('/work/tmp').stat().st_dev == Path('/work').stat().st_dev
+    assert Path('/tmp').stat().st_dev != Path('/work').stat().st_dev
+    assert os.statvfs('/tmp').f_blocks * os.statvfs('/tmp').f_frsize <= 64*1024**2
+    assert os.statvfs('/deps/npm').f_flag & os.ST_RDONLY
     assert os.statvfs('/input').f_flag & os.ST_RDONLY
     assert os.statvfs('/tools').f_flag & os.ST_RDONLY
     assert os.statvfs('/deps/wheels').f_flag & os.ST_RDONLY
@@ -64,9 +85,11 @@ def fixture(store, owner, *, runtime='python-fastapi', host=False, test=TEST, ap
     if vite:
         (w/'frontend').mkdir()
         (w/'frontend/package.json').write_text(json.dumps(dict(name='fixture',private=True,
-            scripts={'build':'vite build','postinstall':'exit 79'},devDependencies={'vite':os.getenv('COVE_QA_VITE_VERSION','5.4.21')})))
+            scripts={'build':'vite build','postinstall':'exit 79'},devDependencies={'vite':checked_vite()})))
         if lock:
-            (w/'frontend/package-lock.json').write_bytes(Path(lock).read_bytes())
+            data = Path(lock).read_bytes()
+            checked_vite(data)
+            (w/'frontend/package-lock.json').write_bytes(data)
         (w/'frontend/index.html').write_text(HTML)
         (w/'frontend/main.js').write_text(JS)
     else:
@@ -114,6 +137,7 @@ class ManagedLinux(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status,404)
         raw,status=await asyncio.to_thread(e['runtime'].get,'/api/overview')
         self.assertEqual((json.loads(raw)['count'],status),(7,200))
+        self.assertEqual(json.loads(raw)['runtime_tmp'],'/tmp')
         self.assertIn(b'./assets/',self.m.asset(e,'index.html')[0])
         proc=e['runtime'].proc
         group=Path('/sys/fs/cgroup'+Path(f'/proc/{proc.pid}/cgroup').read_text().strip().split(':')[-1])
@@ -136,7 +160,9 @@ class ManagedLinux(unittest.IsolatedAsyncioTestCase):
         f=self.store.workspace_dir('qa',pid)/'frontend'
         pkg=json.loads((seed/'package.json').read_text());pkg['scripts']={'build':'vite build'}
         (f/'package.json').write_text(json.dumps(pkg))
-        (f/'package-lock.json').write_bytes((seed/'package-lock.json').read_bytes())
+        data = (seed/'package-lock.json').read_bytes()
+        checked_vite(data)
+        (f/'package-lock.json').write_bytes(data)
         (f/'index.html').write_text('<div id="root"></div><script type="module" src="./main.tsx"></script>')
         (f/'vite.config.js').write_text("import react from '@vitejs/plugin-react'; export default {plugins:[react()]};")
         (f/'main.tsx').write_text("import React from 'react';import {createRoot} from 'react-dom/client';import axios from 'axios';import {LineChart,Line} from 'recharts';axios.get('./api/overview').then(({data})=>createRoot(document.getElementById('root')!).render(<><h1>{data.label}</h1><LineChart width={100} height={80} data={[{value:data.count}]}><Line dataKey='value'/></LineChart></>));")
@@ -148,6 +174,7 @@ class ManagedLinux(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.finish(e),'published',e['message']);self.assertEqual(e['health'],200)
         raw,status=await asyncio.to_thread(e['runtime'].get,'/api/overview')
         self.assertEqual((json.loads(raw)['count'],status),(7,200))
+        self.assertEqual(json.loads(raw)['runtime_tmp'],'/tmp')
         self.assertIn(b'./assets/',self.m.asset(e,'index.html')[0]);cancel(self.store,'qa',*args)
         await asyncio.wait_for(e['task'],15);self.assertFalse(e['runtime'].alive())
 
