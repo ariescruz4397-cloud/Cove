@@ -86,6 +86,8 @@ namespace CoveDesktop {
             location.Margin=new Padding(12,0,0,0);location.AutoEllipsis=true;bar.Controls.Add(location);
             settings=ActionButton("Server",78,delegate{Configure();});
             bar.Controls.Add(settings);
+            here=ActionButton("This PC",82,LocalClick);
+            tip.SetToolTip(here,LocalHelp);bar.Controls.Add(here);
             bar.SizeChanged+=delegate{FitBar();};
             content.Dock=DockStyle.Fill;
             Controls.Add(content);Controls.Add(bar);
@@ -103,7 +105,7 @@ namespace CoveDesktop {
             deadline.Tick+=delegate{deadline.Stop();if(loading){Problem("Connection timed out","Check your private network and server, then try again.");if(core!=null)core.Stop();}};
             Shown+=delegate{FitBar();server=Policy.Load(root);Connect();};
             quotaTimer.Tick+=delegate{PaintQuota();};quotaTimer.Start();
-            FormClosed+=delegate{generation++;deadline.Dispose();quotaTimer.Dispose();tip.Dispose();if(view!=null)view.Dispose();};
+            FormClosed+=delegate{InvalidateLocal();generation++;deadline.Dispose();quotaTimer.Dispose();tip.Dispose();if(view!=null)view.Dispose();};
 #if QA
             SetupTest();
 #endif
@@ -123,11 +125,13 @@ namespace CoveDesktop {
             if(view!=null)view.Visible=false;
         }
         void Problem(string title,string body) {
+            InvalidateLocal();
             loading=false;failed=true;deadline.Stop();
             location.Text=server==null?"Choose a private server":"Offline   "+server;
             ShowStatus(title,body,server!=null);
         }
         void BeginLoad(){
+            InvalidateLocal();
             failed=false;loading=true;invalidCertificate=false;
             location.Text="Connecting   "+server;
             ShowStatus("Connecting to Cove",server,false);deadline.Stop();deadline.Start();
@@ -196,7 +200,7 @@ namespace CoveDesktop {
                     }
                     screen.Visible=false;web.Visible=true;web.Focus();location.Text=server;PaintQuota();
                 };
-                core.HistoryChanged+=(o,e)=>{if(id==generation){Buttons();PaintQuota();}};
+                core.HistoryChanged+=(o,e)=>{if(id==generation){InvalidateLocal();Buttons();PaintQuota();}};
                 core.ProcessFailed+=(o,e)=>{if(id==generation && (e.ProcessFailedKind==CoreWebView2ProcessFailedKind.BrowserProcessExited ||
                     e.ProcessFailedKind==CoreWebView2ProcessFailedKind.RenderProcessExited))
                     Problem("Cove stopped responding","Try again to reconnect to your server.");};

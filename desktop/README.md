@@ -11,6 +11,24 @@ Cove Desktop opens the existing private Cove service in its own window. The Code
 
 Requires a supported Windows x64 system with .NET Framework 4.8 and the Microsoft Edge WebView2 Evergreen runtime. The portable QA build has no publisher signature or automatic updater. Keep Windows and the runtime updated. To update, extract a verified package into another clean folder and run it. To roll back, close the app and launch the previous verified copy. Removing the portable files leaves local profile data in place.
 
+## Code actions on this PC (Windows only)
+
+Use a private, local folder with a UTF-8 `index.html` up to 256 KiB. If a project exists only on MacNAS, first obtain a trusted local copy through your normal export workflow. This feature never downloads or deploys it.
+
+In Desktop, use the trusted default server. Open Code from the home workspace. Type one of the requests below in **Code request** and click **This PC** in the native toolbar. **Send** and Ctrl+Enter still target MacNAS. The local action leaves the draft in place. Clear it before pressing Send if you don't intend to submit it.
+
+| Request | Local result |
+| --- | --- |
+| open the project | Open the selected folder's index.html in Cove's read-only source window. |
+| open the generated app | Show a static layout of the HTML body in a separate private preview. Only simple text and layout elements survive. Scripts, styles, links, inputs and assets do not run or load. |
+| run the tests here | Run four local HTML marker checks with Windows FIND and see bounded output and exit codes. Cancel stops the active check and skips remaining checks. |
+
+Choose a folder each time. Selecting it lets Cove validate the path and metadata and take a read lock. Inspect the absolute file and action in the native dialog and choose **Approve once** within 60 seconds. Reject anything unexpected. Cove reads file contents only after approval and sends no local paths, contents or results back to the server. No local result sharing API is available. Use only a folder intended for this purpose. This is a Windows-login feature and the local user controls the approval.
+
+The folder must be an ordinary fixed-drive path with simple names (ASCII letters, numbers, spaces, underscores, parentheses, periods and hyphens). Avoid cloud sync, links, reserved paths and active writers. Only the root index.html is used. The source viewer is read-only. The preview is a structural approximation. The checks count lines containing opening and closing title and body markers, including possible matches in comments. They cannot establish HTML validity, working gameplay or success of a project's own tests. No npm, Python, user code, shell or external applications are launched.
+
+Checks require Windows x64 AppContainer, low-privilege policy and job support. Each process gets the approved bytes over stdin and only the system working directory. No project directory is mounted or granted. Each command gets a temporary OS sandbox profile and a 3-second execution budget. Unsupported isolation stops the check. No unrestricted retry exists. See `desktop/windows/LocalCheck.cs`. The current macOS target has no local action support.
+
 ## Isolation and compatibility
 
 The native shell stores only the selected origin in `%LOCALAPPDATA%\Cove Desktop\server.txt`. WebView2 handles each origin's sessions, site storage and cache in a separate subfolder of `Profiles`. Treat this directory as private. The app disables password saving, general autofill, native host objects, web messages, developer tools and permission requests. It checks origins and HTTPS certificates. There is no native command bridge. External HTTPS links to web domains require confirmation before they open in the default browser. Some cross-site sign-in, embedded resources, media, voice, notifications, downloads and permission-dependent features may be unavailable.

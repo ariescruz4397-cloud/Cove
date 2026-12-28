@@ -107,6 +107,7 @@ namespace CoveDesktop {
                     Console.WriteLine("PASS same-origin Code path, back, forward, home and blocked foreign navigation");
                     var file=Environment.GetEnvironmentVariable("COVE_QUOTA_QA_FIXTURE");
                     if(!String.IsNullOrEmpty(file))await QuotaFlow(file);
+                    await LocalFlow();
                 } catch(Exception ex) {
                     Console.WriteLine("FAIL "+ex.Message+" "+detail.Text);
                     Environment.ExitCode=1;
@@ -130,6 +131,7 @@ namespace CoveDesktop {
                 int status=(++documents==1)?503:200;
                 string title=e.Request.Uri.EndsWith("/code")?"Synthetic Code":"Synthetic sign in";
                 string html="<!doctype html><title>"+title+"</title><main id='cove-main' aria-label='Quotas'><div id='cove-quota-companion-slot'></div>"+title+"</main>";
+                if(e.Request.Uri.Contains("?coveEngine="))html="<!doctype html><title>Local fixture</title><div class='desktop-workspace'><div class='composer-card'><textarea aria-label='Code request'></textarea><button class='send-btn' onclick='window.sent=true'>Send</button></div></div>";
                 e.Response=env.CreateWebResourceResponse(new MemoryStream(Encoding.UTF8.GetBytes(html)),status,status==200?"OK":"Offline","Content-Type: text/html\r\nCache-Control: no-store");
             };
         }

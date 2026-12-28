@@ -27,8 +27,8 @@ $forms='Microsoft.Web.WebView2.WinForms.dll'
 Copy-Item "$sdk/lib/net462/$core","$sdk/lib/net462/$forms","$sdk/runtimes/win-x64/native/WebView2Loader.dll","$sdk/LICENSE.txt","$sdk/NOTICE.txt" -Destination $out
 $extra=@()
 $flags=@('/target:winexe')
-if($Test){$flags=@('/target:exe','/define:QA'); $extra=@("$PSScriptRoot\Tests.cs")}
-Invoke-CoveCompiler @flags "/win32icon:$root\Cove.ico" "/win32manifest:$PSScriptRoot\Cove.manifest" "/out:$out\Cove.exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/resource:$PSScriptRoot\QuotaPanel.js,CoveQuotaPanel.js" "/r:$out\$core" "/r:$out\$forms" "$PSScriptRoot\Cove.cs" "$PSScriptRoot\Policy.cs" "$PSScriptRoot\QuotaData.cs" @extra
+if($Test){$flags=@('/target:exe','/define:QA'); $extra=@("$PSScriptRoot\Tests.cs","$PSScriptRoot\LocalTests.cs")}
+Invoke-CoveCompiler @flags "/win32icon:$root\Cove.ico" "/win32manifest:$PSScriptRoot\Cove.manifest" "/out:$out\Cove.exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/resource:$PSScriptRoot\QuotaPanel.js,CoveQuotaPanel.js" "/r:$out\$core" "/r:$out\$forms" "$PSScriptRoot\Cove.cs" "$PSScriptRoot\LocalActions.cs" "$PSScriptRoot\LocalProject.cs" "$PSScriptRoot\LocalCheck.cs" "$PSScriptRoot\Policy.cs" "$PSScriptRoot\QuotaData.cs" @extra
 if($Test){
     Invoke-CoveCompiler /target:exe /define:QA /r:System.Web.Extensions.dll "/out:$out\QuotaBridgeFixture.exe" "$PSScriptRoot\QuotaBridgeHost.cs" "$PSScriptRoot\QuotaData.cs"
     Invoke-CoveCompiler /target:exe /r:System.Web.Extensions.dll "/out:$out\QuotaDataTests.exe" "$PSScriptRoot\QuotaDataTests.cs" "$PSScriptRoot\QuotaData.cs"
@@ -39,8 +39,25 @@ if($Test){
         if($LASTEXITCODE){throw 'Browser to native QA failed'}
         $env:COVE_QUOTA_QA_FIXTURE=Join-Path $out 'fixture.json'
     }else{$env:COVE_QUOTA_QA_FIXTURE=$null}
-    & "$out\Cove.exe"
-    if($LASTEXITCODE){throw 'Cove QA failed'}
+    $temp=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
+    $area=Join-Path $temp ('Cove-Junction-'+[guid]::NewGuid().ToString('N'))
+    $target=Join-Path $area 'target'
+    $link=Join-Path $area 'link'
+    $file=Join-Path $target 'index.html'
+    [void][IO.Directory]::CreateDirectory($target)
+    try{
+        [IO.File]::WriteAllText($file,'synthetic')
+        New-Item -ItemType Junction -Path $link -Target $target|Out-Null
+        $env:COVE_TEST_JUNCTION=$link
+        & "$out\Cove.exe"
+        if($LASTEXITCODE){throw 'Cove QA failed'}
+    }finally{
+        $env:COVE_TEST_JUNCTION=$null
+        if([IO.Directory]::Exists($link)){[IO.Directory]::Delete($link)}
+        [IO.File]::Delete($file)
+        [IO.Directory]::Delete($target)
+        [IO.Directory]::Delete($area)
+    }
 } else {
     Invoke-CoveCompiler /target:exe /r:System.Web.Extensions.dll "/out:$out\CoveQuotaBridge.exe" "$PSScriptRoot\QuotaBridgeHost.cs" "$PSScriptRoot\QuotaData.cs"
     Copy-Item -LiteralPath "$PSScriptRoot\Register-QuotaBridge.ps1" -Destination $out
