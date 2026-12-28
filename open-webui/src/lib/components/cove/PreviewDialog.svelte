@@ -3,6 +3,7 @@
 	export let url = '';
 	export let title = 'Private preview';
 	export let metaText = '';
+	export let onRestart: (() => void) | null = null;
 	export let onClose: () => void = () => {};
 
 	let dialog: HTMLDialogElement | null = null;
@@ -22,6 +23,7 @@
 	}
 
 	function restart() {
+		if (onRestart) { onRestart(); return; }
 		reloadNonce += 1;
 	}
 

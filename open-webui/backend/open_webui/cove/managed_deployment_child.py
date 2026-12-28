@@ -9,7 +9,6 @@ import re
 import resource
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import time
@@ -26,25 +25,14 @@ MAX_FILES = 20000
 MAX_RELEASE = 150 * 1024 * 1024
 
 def lock_down():
-    """Bring up only private loopback, then drop every capability before project code."""
-    import fcntl
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        data = fcntl.ioctl(sock.fileno(), 0x8913, struct.pack("16sH", b"lo", 0))
-        flags = struct.unpack("16sH", data)[1] | 1
-        fcntl.ioctl(sock.fileno(), 0x8914, struct.pack("16sH", b"lo", flags))
+    """Bubblewrap configures private loopback. No capability is needed here."""
     libc = ctypes.CDLL(None, use_errno=True)
-    class Header(ctypes.Structure):
-        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
-    class Data(ctypes.Structure):
-        _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32), ("inheritable", ctypes.c_uint32)]
-    for cap in range(64):
-        libc.prctl(24, cap, 0, 0, 0)  # PR_CAPBSET_DROP
-    if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.capset(ctypes.byref(Header(0x20080522, 0)), ctypes.byref((Data * 2)())) != 0:
-        raise RuntimeError("Could not remove sandbox capabilities")
-    status = P("/proc/self/status").read_text()
-    if not re.search(r"(?m)^CapEff:\s+0+$", status) or not re.search(r"(?m)^NoNewPrivs:\s+1$", status):
+    if os.geteuid() == 0 or libc.prctl(38, 1, 0, 0, 0) != 0:
+        raise RuntimeError("Expected unprivileged worker")
+    status = dict(line.split(":", 1) for line in P("/proc/self/status").read_text().splitlines() if ":" in line)
+    if int(status["NoNewPrivs"]) != 1 or any(int(status[k],16) for k in ("CapEff","CapPrm","CapInh","CapAmb","CapBnd")):
         raise RuntimeError("Sandbox capability verification failed")
-    if any(n != "lo" for _, n in socket.if_nameindex()):
+    if {n for _, n in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("Sandbox unexpectedly has an external interface")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_RELEASE, MAX_RELEASE))
@@ -59,10 +47,7 @@ def run(argv, cwd, stage, env=None):
     with log.open("wb") as f:
         p = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=240)
     if p.returncode:
-        with log.open("rb") as f:
-            f.seek(max(0, log.stat().st_size - 3000))
-            detail = f.read(3000).decode("utf-8", "replace")
-        raise RuntimeError(stage + " failed (exit " + str(p.returncode) + "):\n" + detail)
+        raise RuntimeError(stage + " failed (exit " + str(p.returncode) + ")")
 
 def collect_zip(z, base, prefix, count):
     for f in sorted(base.rglob("*")):
@@ -93,8 +78,8 @@ def build(config):
     if runtime == "python-fastapi":
         req = config["requirements"]
         # Every argv item was checked again by trusted launcher. No project flags, URLs, or shell.
-        run(["/tools/bin/python", "-m", "pip", "install", "--no-index", "--find-links=/deps/wheels",
-             "--only-binary=:all:", "--disable-pip-version-check", "--target", "/work/deps", "pytest", *req],
+        run(["/tools/bin/python", "-I", "-m", "pip", "install", "--no-index", "--find-links=/deps/wheels",
+             "--only-binary=:all:", "--disable-pip-version-check", "--target", "/work/deps", "pytest", "httpx", *req],
             src, "install Python packages from approved wheelhouse", env)
         run(["/tools/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "backend/tests"],
             src, "backend tests", env)
@@ -106,7 +91,7 @@ def build(config):
         cmd = "ci" if (frontend / "package-lock.json").is_file() else "install"
         run(["/usr/bin/npm", cmd, "--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", str(cache)],
             frontend, "install frontend packages from approved offline cache", env)
-        run(["/usr/bin/npm", "run", "build", "--", "--base=./"],
+        run(["/usr/bin/node", "--disable-wasm-trap-handler", "--max-old-space-size=384", "node_modules/vite/bin/vite.js", "build", "--base=./"],
             frontend, "frontend build", env)
         dist = frontend / "dist"
         if dist.is_symlink() or not (dist / "index.html").is_file():
@@ -116,9 +101,13 @@ def build(config):
         # Plain static projects only: never publish arbitrary source or hidden files.
         for f in INPUT.rglob("*"):
             if f.is_file() and f.suffix.lower() in {".html",".css",".js",".mjs",".json",".svg",".png",".jpg",".jpeg",".webp",".gif",".ico",".woff",".woff2",".ttf"} and not f.name.startswith(".") and f.name != "cove-deploy.json":
+                if any(part.startswith(".") for part in f.relative_to(INPUT).parts):continue
                 dest = static / f.relative_to(INPUT);dest.parent.mkdir(parents=True, exist_ok=True);shutil.copyfile(f,dest)
         if not (static / "index.html").is_file():
             raise RuntimeError("Static project needs index.html at root")
+    else:
+        # API-only builds have no public source tree.
+        (static / "index.html").write_text("<!doctype html><title>Private API</title><main>Private API · Startup passed. No Vite frontend supplied.</main>", encoding="utf-8")
     count = [0, 0]
     with zipfile.ZipFile(sys.stdout.buffer, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
         collect_zip(z, INPUT, "source", count)
@@ -183,5 +172,5 @@ if __name__=="__main__":
         elif sys.argv[1]=="runtime":runtime(cfg)
         else:raise RuntimeError("Invalid trusted worker mode")
     except Exception as exc:
-        print("managed worker: "+str(exc)[:3500],file=sys.stderr,flush=True)
+        print("managed worker: "+type(exc).__name__,file=sys.stderr,flush=True)
         raise SystemExit(1)

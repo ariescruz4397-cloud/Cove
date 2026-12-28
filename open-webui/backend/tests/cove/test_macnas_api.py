@@ -50,6 +50,86 @@ class DiagnosticAPI(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*self.orch._tasks.values())
             return r.json()['chat']['id']
 
+    @unittest.skipUnless(os.getenv("COVE_MANAGED_QA")=="1", "requires disposable managed host")
+    async def test_private_worker(self):
+        import base64
+        import json
+        from test_managed_linux import fixture
+        router = sys.modules['open_webui.routers.cove']
+        self.enterContext(patch.object(router, '_lookup_managed_admin', AsyncMock(return_value=self.user)))
+        readings = self.enterContext(patch.object(router, 'collect_host_diagnostics', AsyncMock(return_value={'synthetic':True})))
+        pid = fixture(self.store,self.user.id,host=True)
+        project = f'projects/{pid}/'
+        base = project + 'deployment/'
+        origin = os.environ['COVE_DEPLOY_PUBLIC_ORIGIN']
+        async def post(action, body, status=200, site=origin):
+            r = await self.client.post(base+action,json=body,headers={'Origin':site})
+            self.assertEqual(r.status_code,status,action)
+            return r.json()
+        def approval(data):
+            return {k:data['review'][k] for k in ('digest','requestId')}
+        early = approval(await post('review',{}))
+        await post('approve',{**early,'managed':'true'},422)
+        self.assertEqual((await post('approve',early))['managed']['status'],'idle')
+        await post('cancel',early)
+        r = await self.client.put(project+'host-diagnostics',json={'enabled':True})
+        self.assertEqual(r.status_code,200)
+        args = approval(await post('review',{}))
+        self.assertNotEqual(early,args)
+        self.assertEqual((await post('approve',{**args,'managed':True}))['managed']['status'],'building')
+        mgr = self.orch._managed_deployer
+        e = mgr.entries[(self.user.id,pid)]
+        async def cleanup():
+            await asyncio.to_thread(mgr.stop,self.user.id,pid)
+            await asyncio.wait_for(e['task'],20)
+        self.addAsyncCleanup(cleanup)
+        for _ in range(450):
+            state = (await self.client.get(base+'status')).json()['managed']
+            if state['status'] not in ('building','validating'): break
+            await asyncio.sleep(.2)
+        self.assertEqual(state['status'],'published',state)
+        again = await post('start',args)
+        self.assertEqual(again['managed']['status'],'published')
+        self.assertEqual(len(mgr.entries),1)
+        await post('session',{},403,'https://fixture.invalid')
+        self.assertFalse(mgr.tickets)
+        session = await post('session',{})
+        self.assertEqual(session['sandbox'],'allow-scripts')
+        url = origin + session['url']
+        iframe = {'Sec-Fetch-Dest':'iframe','Sec-Fetch-Site':'same-origin'}
+        opaque = {'Origin':'null','Sec-Fetch-Site':'cross-site','Sec-Fetch-Dest':'empty'}
+        async def get(path,headers,expected=200):
+            r = await self.client.get(url+path,headers=headers)
+            self.assertEqual(r.status_code,expected,path)
+            return r
+        await get('',opaque,401)
+        await get('api/overview',opaque,401)
+        root = await get('',iframe)
+        await get('',iframe,401)
+        await get('api/overview',iframe,401)
+        self.assertIn("sandbox allow-scripts;",root.headers['content-security-policy'])
+        self.assertEqual(root.headers['cache-control'],'no-store')
+        results = {'':root}
+        for asset in e['assets']:
+            if asset!='index.html':
+                results[asset] = await get(asset,{**opaque,'Sec-Fetch-Dest':'script'})
+        results['api/overview'] = await get('api/overview',opaque)
+        self.assertEqual(results['api/overview'].json()['count'],7)
+        await get('backend/main.py',opaque,404)
+        for _ in range(2):
+            results['api/cove/host-diagnostics'] = await get('api/cove/host-diagnostics',opaque)
+        readings.assert_awaited_once()
+        token = url.split('/')[-2]
+        capture = {key:dict(headers={k:v.replace(token,'x'*43) for k,v in r.headers.items()},
+                     body=base64.b64encode(r.content).decode()) for key,r in results.items()}
+        if os.getenv('COVE_QA_CAPTURE'):
+            Path(os.environ['COVE_QA_CAPTURE']).write_text(json.dumps(capture))
+        r = await self.client.put(project+'host-diagnostics',json={'enabled':False})
+        self.assertEqual(r.status_code,200)
+        await get('api/overview',opaque,401)
+        await asyncio.wait_for(e['task'],15)
+        self.assertFalse(e['runtime'].alive())
+
     async def test_auth_before_routing(self):
         del os.environ['COVE_ENABLE_HOST_DIAGNOSTICS']
         await self.post(expected=422)

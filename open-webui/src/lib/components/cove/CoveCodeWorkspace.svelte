@@ -104,12 +104,15 @@
 			if (['building', 'validating', 'published'].includes(managed?.status)) {
 				managedTimer = setTimeout(() => refreshManaged(id), managed.status === 'published' ? 12000 : 2200);
 			}
-		} catch { /* A legacy or unavailable worker cannot be presented as a live app. */ }
+		} catch {
+			if (current?.id === id && version === managedVersion) managed = null;
+		}
 	}
 	async function runManagedAgain() {
 		const id = current?.id, record = deploymentView;
 		if (!canManage || manageLocked || !record || record.status !== 'approved-awaiting-deployer' ||
 			!managed?.available || ['building','validating','published'].includes(managed?.status)) return;
+		if (!window.confirm('Run the approved checkpoint in isolation and publish it privately if its checks pass?')) return;
 		deploymentAction = true;
 		try {
 			const result = await coveApi('/projects/' + encodeURIComponent(id) + '/deployment/start',
@@ -124,13 +127,17 @@
 		deploymentAction = true;
 		try {
 			const result = await coveApi('/projects/' + encodeURIComponent(id) + '/deployment/session',{method:'POST',body:{}});
-			if (destroyed || current?.id !== id || !canManage) return;
+			if (destroyed || current?.id !== id || !canManage || managed?.status !== 'published') return;
 			if (!/^\/api\/v1\/cove\/managed-app\/[A-Za-z0-9_-]{43}\/$/.test(result.url)) throw new Error('Unexpected app session URL');
 			deploymentView = null;
 			dialogUrl = result.url;
-			dialogMeta = 'Managed private app · health verified · 10 minute authenticated session';
+			dialogMeta = 'Managed private app · 10-minute session · reopen to renew';
 			dialogOpen = true;
-		} catch(e) { if (current?.id === id) actionError = extractCoveErrorMessage(e); }
+		} catch(e) { if (current?.id === id) {
+			if (deploymentView) reviewError = extractCoveErrorMessage(e);
+			else actionError = extractCoveErrorMessage(e);
+			void refreshManaged(id);
+		} }
 		finally { deploymentAction = false; }
 	}
 
@@ -142,7 +149,7 @@
 		actionError = '';
 		try {
 			await coveApi('/projects/' + encodeURIComponent(id) + '/host-diagnostics', { method: 'PUT', body: { enabled } });
-			if (current?.id === id) await refreshBuild(id);
+			if (current?.id === id) { await refreshBuild(id); await refreshManaged(id); }
 		} catch (e) {
 			if (current?.id === id) actionError = extractCoveErrorMessage(e);
 		} finally { deploymentAction = false; }
@@ -158,7 +165,8 @@
 		actionError = reviewError = '';
 		try {
 			const result = await coveApi('/projects/' + encodeURIComponent(id) + '/deployment/' + action, {
-				method: 'POST', body: action === 'review' ? {} : { digest: record.digest, requestId: record.requestId }
+				method: 'POST', body: action === 'review' ? {} : { digest: record.digest, requestId: record.requestId,
+					...(action === 'approve' && managed?.available === true ? { managed: true } : {}) }
 			});
 			if (current?.id !== id || destroyed) return;
 			if (result.review?.projectId !== id) throw new Error('Reload the project and review it again.');
@@ -751,7 +759,7 @@
 								</button>
 								<button class="work-btn compact" type="button" disabled={manageLocked}
 									on:click={() => deploymentDecision('review')}>Review deployment</button>
-								{#if managed?.status === 'published'}
+								{#if managed?.status === 'published' && managed.requestId === current.deploymentReview?.requestId && !deploymentView}
 									<span>Published · private app</span>
 									<button class="work-btn primary compact" disabled={manageLocked} on:click={openManagedApp}>Open managed app</button>
 								{:else if ['building','validating'].includes(managed?.status)}
@@ -880,7 +888,7 @@
 			{:else if record.status === 'pending-review'}
 				<p>{managed?.available ? 'Approval queues the exact checkpoint for isolated package installation, build, tests and health checks. Private publication happens only after verification.' : 'Review the proposal below. Approval records this checkpoint for a trusted operator to verify. It does not run commands or publish the app.'}</p>
 			{:else if record.status === 'approved-awaiting-deployer'}
-				<p role="status">{managed?.status === 'published' ? 'Published · managed private app health verified.' : managed?.available ? 'Approved · managed worker has not published the app unless explicitly shown as published below.' : 'Approved · awaiting operator verification and deployment. The app has not been published by Cove.'}</p>
+				<p role="status">{managed?.status === 'published' ? 'Published privately · startup checks passed.' : managed?.available ? 'Approved · managed worker has not published the app unless explicitly shown as published below.' : 'Approved · awaiting operator verification and deployment. The app has not been published by Cove.'}</p>
 			{:else}
 				<p role="status">Deployment request cancelled.</p>
 			{/if}
@@ -888,7 +896,7 @@
 				<p><strong>Managed worker:</strong> {managed.status}</p>
 				{#if managed.message}<pre>{managed.message}</pre>{/if}
 				{#if managed.artifactSha256}<p>Verified artifact: <code>{managed.artifactSha256}</code></p>{/if}
-				{#if managed.status === 'published'}<p>Health HTTP {managed.health} · private session required</p>{/if}
+				{#if managed.status === 'published'}<p>{managed.health ? 'HTTP startup check ' + managed.health : 'Static files verified'} · private session required</p>{/if}
 			{/if}
 			<strong>Checkpoint {record.revision}</strong>
 			<p>{record.fileCount} files · {record.bytes} bytes · {record.plan.runtime}</p>
@@ -915,7 +923,7 @@
 					<button type="button" class="work-btn danger" disabled={manageLocked} on:click={() => deploymentDecision('cancel')}>Cancel request</button>
 					{#if record.status === 'pending-review'}
 						<button type="button" class="work-btn primary" disabled={manageLocked} on:click={() => deploymentDecision('approve')}>{managed?.available ? 'Approve & deploy' : 'Approve handoff'}</button>
-					{:else if managed?.status === 'published'}
+					{:else if managed?.status === 'published' && record.requestId === managed.requestId}
 						<button type="button" class="work-btn primary" disabled={manageLocked} on:click={openManagedApp}>Open managed app</button>
 					{:else if managed?.available && !['building','validating'].includes(managed?.status)}
 						<button type="button" class="work-btn primary" disabled={manageLocked} on:click={runManagedAgain}>Run approved deployment</button>
@@ -934,7 +942,7 @@
                 </div>
         </dialog>
     {/if}
-	<PreviewDialog bind:open={dialogOpen} url={dialogUrl} title={current?.title || 'Private preview'} metaText={dialogMeta} />
+	<PreviewDialog onRestart={dialogUrl.includes('/managed-app/') ? openManagedApp : null} bind:open={dialogOpen} url={dialogUrl} title={current?.title || 'Private preview'} metaText={dialogMeta} />
 </CoveShell>
 
 <style>

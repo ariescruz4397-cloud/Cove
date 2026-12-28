@@ -11,6 +11,7 @@ import select
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -46,7 +47,8 @@ def private_origin(value):
         raise ValueError("Managed deployment needs a configured private HTTPS Cove origin")
     try:addr=ipaddress.ip_address(u.hostname or "")
     except ValueError:raise ValueError("Managed deployment origin must use a private LAN IP") from None
-    if not (addr.is_private or addr.is_loopback) or addr.is_unspecified or addr.is_multicast:
+    networks = ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","fc00::/7")
+    if not (addr.is_loopback or any(addr in ipaddress.ip_network(net) for net in networks)):
         raise ValueError("Managed deployment origin must be private")
     return value.rstrip("/")
 
@@ -76,6 +78,64 @@ def available():
     try:deployed_config();return True
     except (OSError,ValueError):return False
 
+class BuildFailed(ValueError):
+    """Public messages are fixed by the worker, never project output."""
+
+
+def _metadata(path, limit):
+    if path.stat().st_size > limit:
+        raise ValueError("Dependency metadata exceeds the recipe limit")
+    def unique(items):
+        if len(dict(items)) != len(items):
+            raise ValueError("Duplicate dependency field")
+        return dict(items)
+    try:
+        value = json.loads(path.read_bytes().decode("utf-8"), object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ValueError("Malformed dependency metadata") from None
+    if not isinstance(value,dict):
+        raise ValueError("Invalid dependency object")
+    return value
+
+
+def _frontend(frontend):
+    pkg = _metadata(frontend/"package.json", 65536)
+    scripts = pkg.get("scripts")
+    if not isinstance(scripts,dict) or scripts.get("build") != "vite build":
+        raise ValueError("The managed frontend requires the fixed vite build recipe")
+    if set(pkg) & {"workspaces","overrides","config","bundleDependencies","bundledDependencies","packageManager"}:
+        raise ValueError("Unsupported frontend package configuration")
+    if any((root / n).exists() for root in (frontend,frontend.parent)
+           for n in (".npmrc","npm-shrinkwrap.json","yarn.lock","pnpm-lock.yaml")):
+        raise ValueError("Unsupported package configuration or lockfile")
+    packages=set()
+    for group in ("dependencies","devDependencies","optionalDependencies","peerDependencies"):
+        deps=pkg.get(group,{})
+        if not isinstance(deps,dict) or len(deps)>80:
+            raise ValueError("Invalid dependency list")
+        for name,version in deps.items():
+            if (not re.fullmatch(r"(?:@[a-z0-9][a-z0-9_.-]*/)?[a-z0-9][a-z0-9_.-]*",name)
+                    or not isinstance(version,str) or not re.fullmatch(r"[~^<>=*0-9.xX |.-]{1,80}",version)):
+                raise ValueError("Use registry semver dependencies from the curated offline cache")
+            packages.add(name)
+    if "vite" not in packages:
+        raise ValueError("The frontend must declare Vite")
+    lock=frontend/"package-lock.json"
+    if lock.exists():
+        doc=_metadata(lock,2*1024*1024)
+        entries=doc.get("packages")
+        if doc.get("lockfileVersion")!=3 or not isinstance(entries,dict) or "node_modules/vite" not in entries:
+            raise ValueError("Use an npm v3 registry lockfile")
+        for name,row in entries.items():
+            if name=="":continue
+            if (not isinstance(row,dict) or row.get("link")
+                    # npm lock keys are identifiers, never paths to open in the project.
+                    or not re.fullmatch(r"(?:node_modules/(?:@[a-z0-9_.-]+/)?[a-z0-9][a-z0-9_.-]*/)*node_modules/(?:@[a-z0-9_.-]+/)?[a-z0-9][a-z0-9_.-]*",name)
+                    or not re.fullmatch(r"https://registry[.]npmjs[.]org/[@a-zA-Z0-9._/+-]+[.]tgz",str(row.get("resolved")))
+                    or ".." in row["resolved"].split("/") or not re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==",str(row.get("integrity")))):
+                raise ValueError("Only integrity-pinned npm registry packages are allowed")
+
+
 def validate_recipe(source,plan):
     runtime=plan["runtime"]
     if runtime not in ("static","python-fastapi"):
@@ -84,6 +144,8 @@ def validate_recipe(source,plan):
     if runtime=="python-fastapi":
         if not (source/"backend/main.py").is_file() or not (source/"backend/tests").is_dir() or not (source/"requirements.txt").is_file():
             raise ValueError("FastAPI recipe needs backend/main.py, backend/tests and root requirements.txt")
+        if (source/"requirements.txt").stat().st_size > 16384:
+            raise ValueError("Requirements list too large")
         for line in (source/"requirements.txt").read_text(encoding="utf-8").splitlines():
             line=line.strip()
             if not line or line.startswith("#"):continue
@@ -93,13 +155,9 @@ def validate_recipe(source,plan):
         if not req or len(req)>50:raise ValueError("Invalid bounded requirements list")
     f=source/"frontend/package.json"
     if f.is_file():
-        pkg=json.loads(f.read_text(encoding="utf-8"))
-        if not isinstance(pkg,dict) or not isinstance(pkg.get("scripts",{}).get("build"),str) or pkg.get("workspaces"):
-            raise ValueError("Managed frontend recipe requires a single Vite build package")
-        for group in ("dependencies","devDependencies","optionalDependencies","peerDependencies"):
-            for name,version in (pkg.get(group) or {}).items():
-                if not re.fullmatch(r"(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+",str(name)) or not isinstance(version,str) or not re.fullmatch(r"[~^<>=*0-9.xX |.-]{1,80}",version):
-                    raise ValueError("Frontend dependencies must be registry semver ranges; no URLs, local files or Git references")
+        _frontend(f.parent)
+    elif not (source/"index.html").is_file() and runtime=="static":
+        raise ValueError("Static app needs index.html")
     return {"runtime":runtime,"healthPath":plan["healthPath"],"requirements":req}
 
 def copy_snapshot(store,owner,pid,snapshot,dest):
@@ -128,10 +186,11 @@ def copy_snapshot(store,owner,pid,snapshot,dest):
 def sandbox_argv(provision,source,config,mode):
     # Linux only. No writable host mounts, host environment, host filesystem, shared network,
     # ssh keys, server tokens or docker sockets. Bound writable tmpfs and namespace lifetime.
-    a=[shutil.which("bwrap") or "/usr/bin/bwrap","--unshare-all","--cap-add","CAP_NET_ADMIN","--cap-add","CAP_SETPCAP",
+    a=[shutil.which("bwrap") or "/usr/bin/bwrap","--unshare-all","--unshare-user","--cap-drop","ALL","--disable-userns",
        "--die-with-parent","--new-session","--ro-bind","/usr","/usr","--symlink","usr/bin","/bin",
        "--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64","--proc","/proc","--dev","/dev",
        "--size",str(768*1024*1024),"--tmpfs","/work","--size",str(64*1024*1024),"--tmpfs","/tmp",
+       "--ro-bind","/etc/ssl/certs/ca-certificates.crt","/etc/ssl/certs/ca-certificates.crt",
        "--dir","/run","--ro-bind",str(BOOTSTRAP),"/run/cove-worker.py","--ro-bind",str(config),"/run/cove-deploy-config.json",
        "--ro-bind",str(provision["TOOL_ROOT"]),"/tools","--clearenv","--setenv","PATH","/tools/bin:/usr/bin:/bin",
        "--setenv","HOME","/work","--setenv","LC_ALL","C","--chdir","/work"]
@@ -143,7 +202,7 @@ def sandbox_argv(provision,source,config,mode):
     memory="1100M" if mode=="build" else "512M"
     # The whole sandbox process tree, including model-authored subprocesses, is bounded.
     return [shutil.which("systemd-run") or "/usr/bin/systemd-run","--user","--scope","--quiet","--collect",
-            "--unit="+scope,"--property=MemoryMax="+memory,"--property=TasksMax=64","--property=CPUQuota=150%",
+            "--unit="+scope,"--property=MemoryMax="+memory,"--property=MemorySwapMax=0","--property=TasksMax=64","--property=CPUQuota=150%",
             "--property=RuntimeMaxSec="+("500" if mode=="build" else "28800"),"--"]+a+["/usr/bin/python3","-B","/run/cove-worker.py",mode]
 
 def scope_env():
@@ -167,10 +226,14 @@ def run_build(argv,archive,valid):
     proc=subprocess.Popen(argv,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=scope_env())
     out=0; logs=bytearray(); deadline=time.monotonic()+BUILD_SECONDS
     try:
+        next_check=0
         with archive.open("xb") as f:
             pipes={proc.stdout:"out",proc.stderr:"err"}
             while pipes:
-                if time.monotonic()>deadline or not valid():raise ValueError("Build cancelled, approval stale, or deadline exceeded")
+                now=time.monotonic()
+                if now>deadline or (now>=next_check and not valid()):
+                    raise BuildFailed("Build cancelled, approval stale, or deadline exceeded")
+                if now>=next_check:next_check=now+.25
                 for pipe in select.select(list(pipes),[],[],.25)[0]:
                     data=os.read(pipe.fileno(),65536)
                     if not data:
@@ -181,18 +244,39 @@ def run_build(argv,archive,valid):
                         f.write(data)
                     else:
                         logs.extend(data);del logs[:-8000]
-        if proc.wait(timeout=5)!=0:raise ValueError("Isolated build/test failed: "+logs.decode("utf-8","replace")[-1800:])
+        if proc.wait(timeout=5)!=0:
+            phases = [b"install Python packages",b"backend tests",b"install frontend packages",b"frontend build"]
+            phase=next((x.decode() for x in reversed(phases) if b"stage: "+x in logs),"sandbox startup or packaging")
+            raise BuildFailed("Isolated build failed during "+phase+". Check the recipe, tests and offline package availability.")
         if not out:raise ValueError("Build produced no artifact")
-        return logs.decode("utf-8","replace")[-8000:]
-    finally:_kill(proc)
+    finally:
+        _kill(proc)
+        proc.stdout.close()
+        proc.stderr.close()
 
 def unpack_release(archive,dest,snapshot):
+    # The trusted builder emits small non-ZIP64 archives without comments.
+    # Bound central-directory allocation before handing it to ZipFile.
+    size=archive.stat().st_size
+    if not 22 <= size <= MAX_RELEASE:
+        raise ValueError("Invalid managed artifact size")
+    with archive.open("rb") as stream:
+        stream.seek(-22,os.SEEK_END)
+        marker,disk,first,items,count,directory,offset,comment=struct.unpack("<4s4H2LH",stream.read(22))
+    if (marker!=b"PK\x05\x06" or disk or first or comment or items!=count or count>MAX_ARTIFACT_FILES
+            or directory>12*1024*1024 or offset+directory!=size-22):
+        raise ValueError("Invalid managed artifact directory")
     dest.mkdir();count=0;total=0;seen=set()
     with zipfile.ZipFile(archive) as z:
         rows=z.infolist()
         if not rows or len(rows)>MAX_ARTIFACT_FILES:raise ValueError("Artifact inventory too large")
         for row in rows:
             name=row.filename
+            if (row.orig_filename != name or row.flag_bits & 1 or row.compress_type not in (0,8)
+                    or stat.S_IFMT(row.external_attr >> 16) not in (0,stat.S_IFREG)
+                    or ":" in name or len(name.split("/"))>40 or "/" not in name
+                    or name.startswith("static/") and any(p.startswith(".") for p in name.split("/"))):
+                raise ValueError("Invalid release member")
             if name in seen or name.startswith("/") or "\\" in name or len(name)>512 or any(p in ("",".","..") for p in name.split("/")) or name.split("/")[0] not in ("source","deps","static"):
                 raise ValueError("Invalid artifact path")
             if row.is_dir() or stat.S_ISLNK(row.external_attr>>16):raise ValueError("Artifact must contain regular files")
@@ -212,14 +296,20 @@ def unpack_release(archive,dest,snapshot):
         p=dest/name
         if p.stat().st_size!=row["size"] or hashlib.sha256(p.read_bytes()).hexdigest()!=row["sha256"]:
             raise ValueError("Release source hash differs from approved checkpoint")
-    return hashlib.sha256(archive.read_bytes()).hexdigest()
+    with archive.open("rb") as data:
+        return hashlib.file_digest(data,"sha256").hexdigest()
 
 class Runtime:
     def __init__(self,argv):
         self.proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=scope_env())
-        self.lock=threading.Lock();self.buf=bytearray()
+        self.lock=threading.Lock();self.close_lock=threading.Lock();self.buf=bytearray()
     def alive(self):return self.proc.poll() is None
-    def close(self):_kill(self.proc)
+    def close(self):
+        with self.close_lock:
+            if self.proc.stdout.closed:return
+            _kill(self.proc)
+            self.proc.stdin.close()
+            self.proc.stdout.close()
     def read(self,seconds):
         deadline=time.monotonic()+seconds
         while time.monotonic()<deadline:
@@ -254,40 +344,92 @@ class Runtime:
             self.close();raise
         finally:self.lock.release()
 
+def _staging(root):
+    """Reap only abandoned, marked staging trees, never a workspace or active build."""
+    import fcntl
+    # All writers use this lock. A crash releases both directory leases.
+    flags=os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    parent=os.open(root,flags)
+    try:
+        fcntl.flock(parent,fcntl.LOCK_EX)
+        for old in root.glob("cove-managed-*"):
+            if not re.fullmatch(r"cove-managed-[a-z0-9_]{8}",old.name):continue
+            try:
+                fd=os.open(old,flags)
+                try:
+                    st=os.fstat(fd)
+                    if st.st_uid!=os.geteuid() or st.st_mode & 0o077:continue
+                    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    marker=(old/".cove-managed-v1").lstat()
+                    if stat.S_ISREG(marker.st_mode) and not marker.st_size and marker.st_uid==os.geteuid():
+                        shutil.rmtree(old)
+                finally:os.close(fd)
+            except OSError:continue
+        work=Path(tempfile.mkdtemp(prefix="cove-managed-",dir=root))
+        lease=os.open(work,flags)
+        try:
+            fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            (work/".cove-managed-v1").touch(exist_ok=False)
+            return work,lease
+        except BaseException:
+            os.close(lease)
+            shutil.rmtree(work,ignore_errors=True)
+            raise
+    finally:os.close(parent)
+
+
 class ManagedDeployer:
     """One build at a time, two live apps maximum. No durable false-running status."""
     def __init__(self,store):
         self.store=store;self.entries={};self.tickets={};self.lock=threading.RLock()
+    @staticmethod
+    def is_admin(user, owner):
+        return (getattr(user,"id",None)==owner and getattr(user,"role",None)=="admin"
+                and not getattr(user,"archived_at",None))
+
+    def verify_entry(self,e,user):
+        if not self.is_admin(user,e["owner"]):
+            raise PermissionError("Current administrator required")
+        try:
+            return verified_handoff(self.store,user,e["projectId"],e["digest"],e["requestId"])
+        except (PermissionError,ValueError,OSError):
+            if self.entries.get((e["owner"],e["projectId"])) is e:
+                self.stop(e["owner"],e["projectId"])
+            raise PermissionError("Review the saved checkpoint again") from None
+
     def valid(self,e):
         p=self.store.get_project(e["owner"],e["projectId"]) or {};r=p.get("deploymentReview") or {}
-        return (not p.get("busy") and r.get("status")=="approved-awaiting-deployer" and r.get("requestId")==e["requestId"] and r.get("digest")==e["digest"]
+        return (not e.get("stopped") and not p.get("busy") and r.get("status")=="approved-awaiting-deployer" and r.get("requestId")==e["requestId"] and r.get("digest")==e["digest"]
                 and (not e.get("hostDiagnostics") or (p.get("hostDiagnosticsEnabled") and diagnostics_permitted())))
     def _public(self,e):
         if not e:return {"status":"idle","available":available()}
         return {k:e[k] for k in ("status","projectId","requestId","digest","revision","message","artifactSha256","health") if k in e}|{"available":available()}
     def status(self,owner,pid):
         e=self.entries.get((owner,pid))
-        if e and (not self.valid(e) or (e.get("runtime") and not e["runtime"].alive()) or time.monotonic()>e["expires"]):
+        if e and not e.get("stopped") and (not self.valid(e) or (e.get("runtime") and not e["runtime"].alive()) or time.monotonic()>e["expires"]):
             self.stop(owner,pid)
         return self._public(self.entries.get((owner,pid)))
     def stop(self,owner,pid):
         e=self.entries.get((owner,pid))
         if e:
             e["stopped"]=True
-            if runtime:=e.get("runtime"):runtime.close()
             if e["status"] not in ("failed","cancelled"):e["status"]="stopped";e["message"]="Managed app stopped or approval changed."
         for k,v in list(self.tickets.items()):
             if (v["owner"],v["projectId"])==(owner,pid):self.tickets.pop(k,None)
+        if e and (runtime:=e.get("runtime")):runtime.close()
     async def start(self,admin,pid,digest,request_id,lookup):
         provision=deployed_config()
-        if any(provision[k].is_relative_to(self.store.root.resolve()) for k in ("TOOL_ROOT","WHEELHOUSE","NPM_CACHE")):
+        if any(provision[k].is_relative_to(self.store.root.resolve()) or self.store.root.resolve().is_relative_to(provision[k]) for k in ("TOOL_ROOT","WHEELHOUSE","NPM_CACHE")):
             raise ValueError("Managed cache locations cannot be inside workspace or Cove data storage")
+        if not self.is_admin(admin,admin.id):raise ValueError("Current administrator required")
         snap=await asyncio.to_thread(verified_handoff,self.store,admin,pid,digest,request_id)
         if snap["plan"]["hostDiagnostics"] and not (diagnostics_permitted() and (self.store.get_project(admin.id,pid) or {}).get("hostDiagnosticsEnabled")):
             raise ValueError("Explicit active host-diagnostics consent is required for app metrics")
         key=(admin.id,pid)
         with self.lock:
-            if any(e["status"] in ("building","validating") for e in self.entries.values()):
+            if any(e["status"] in ("building","validating") or
+                   (e.get("stopped") and e.get("task") and not e["task"].done())
+                   for e in self.entries.values()):
                 raise ValueError("Another managed build is active")
             if sum(e["status"]=="published" for k,e in self.entries.items() if k!=key)>=2:
                 raise ValueError("Stop another managed app first")
@@ -305,7 +447,7 @@ class ManagedDeployer:
         # A private staging tree exists only for this attempt. Never bind the real workspace into app code.
         owner,pid=e["owner"],e["projectId"]
         try:
-            work=Path(tempfile.mkdtemp(prefix="cove-managed-",dir=self.store.root))
+            work,lease=_staging(self.store.root)
         except OSError:
             e.update(status="failed",message="Unable to allocate private managed staging directory.")
             return
@@ -313,7 +455,9 @@ class ManagedDeployer:
         def valid():return not e["stopped"] and self.valid(e)
         def build():
             src=copy_snapshot(self.store,owner,pid,snap,work/"snapshot")
-            cfg=validate_recipe(src,snap["plan"])
+            try:cfg=validate_recipe(src,snap["plan"])
+            except (ValueError,OSError,TypeError,RecursionError):
+                raise BuildFailed("Unsupported managed recipe. Check runtime, dependencies and required files.") from None
             config=work/"trusted.json";config.write_text(json.dumps(cfg),encoding="utf-8")
             archive=work/"built.zip";run_build(sandbox_argv(provision,src,config,"build"),archive,valid)
             dest=work/"release";sha=unpack_release(archive,dest,snap)
@@ -321,37 +465,55 @@ class ManagedDeployer:
                 raise ValueError("Built frontend index unavailable")
             # Artifact is host-owned and ready; discard redundant archive/snapshot to save space.
             archive.unlink();shutil.rmtree(src)
-            return cfg,config,dest,sha
+            assets={}
+            for path in (dest/"static").rglob("*"):
+                if path.is_file():assets[path.relative_to(dest/"static").as_posix()]=hashlib.sha256(path.read_bytes()).digest()
+            return cfg,config,dest,sha,assets
         try:
-            cfg,config,dest,sha=await asyncio.to_thread(build)
+            job=asyncio.create_task(asyncio.to_thread(build))
+            try:
+                while not job.done():
+                    done,_=await asyncio.wait({job},timeout=2)
+                    if done:break
+                    if not self.is_admin(await lookup(owner),owner) or not valid():
+                        e["stopped"]=True
+                        e.update(status="stopped",message="Approval or administrator access changed.")
+                        break
+                cfg,config,dest,sha,assets=await asyncio.shield(job)
+            finally:
+                if not job.done():
+                    e["stopped"]=True
+                    await asyncio.gather(job,return_exceptions=True)
             if not valid():raise ValueError("Approval changed during build")
             e["status"]="validating";e["message"]="Isolated build completed; checking runtime."
             if cfg["runtime"]=="python-fastapi":
                 runtime=Runtime(sandbox_argv(provision,dest,config,"runtime"));e["runtime"]=runtime
-                health=await asyncio.to_thread(runtime.ready)
+                try:health=await asyncio.to_thread(runtime.ready)
+                except (OSError,ValueError,TypeError):
+                    raise BuildFailed("Managed app failed its private HTTP startup check.") from None
             else:
                 hp=cfg["healthPath"].strip("/") or "index.html"
                 if not (dest/"static"/hp).is_file():raise ValueError("Static health asset missing")
-                health=200
+                health=None
             fresh=await lookup(owner)
-            await asyncio.to_thread(verified_handoff,self.store,fresh,pid,e["digest"],e["requestId"])
+            await asyncio.to_thread(self.verify_entry,e,fresh)
             if not valid():raise ValueError("Approval changed before publication")
-            e.update(status="published",message="Managed app built, tested and health-checked; private access only.",artifactSha256=sha,health=health,release=dest,origin=provision["origin"])
+            e.update(status="published",message=("Backend tests and private HTTP startup passed." if health else "Static entry and health files verified. Interaction untested."),artifactSha256=sha,health=health,release=dest,origin=provision["origin"],assets=assets)
             while valid() and time.monotonic()<e["expires"] and (not e.get("runtime") or e["runtime"].alive()):
                 await asyncio.sleep(3)
                 fresh=await lookup(owner)
-                if getattr(fresh,"role",None)!="admin":break
-            with self.lock:
-                if self.entries.get((owner,pid)) is e:self.stop(owner,pid)
+                if not self.is_admin(fresh,owner):break
         except Exception as exc:
             if not e["stopped"]:
-                e.update(status="failed",message=str(exc)[:2000])
-                with self.lock:
-                    if self.entries.get((owner,pid)) is e:self.stop(owner,pid)
+                e.update(status="failed",message=str(exc) if isinstance(exc,BuildFailed) else "Worker unavailable or release verification failed. Check approval and provisioning.")
         finally:
-            if e.get("runtime"):e["runtime"].close()
+            if self.entries.get((owner,pid)) is e:
+                e["stopped"]=True
+                await asyncio.to_thread(self.stop,owner,pid)
+            elif e.get("runtime"):await asyncio.to_thread(e["runtime"].close)
             # Avoid retaining executable artifacts or private project content when stopped.
-            shutil.rmtree(work,ignore_errors=True)
+            try:await asyncio.to_thread(shutil.rmtree,work,ignore_errors=True)
+            finally:os.close(lease)
     def ticket(self,owner,pid):
         e=self.entries.get((owner,pid))
         if not e or self.status(owner,pid)["status"]!="published":raise ValueError("No healthy managed app is published")
@@ -367,9 +529,30 @@ class ManagedDeployer:
         if not e or self.status(owner,pid)["status"]!="published" or e["requestId"]!=info["requestId"]:
             raise PermissionError("Managed app unavailable")
         return e
+    def authorize_resource(self,token,path,headers):
+        # No bearer is ever forwarded into the application's HTTP service.
+        # Only the first iframe navigation consumes the document permission.
+        e=self.resolve(token)
+        key=hashlib.sha256(token.encode()).hexdigest()
+        info=self.tickets.get(key)
+        if not info or headers.get("host","").lower()!=urlsplit(e["origin"]).netloc.lower():
+            raise PermissionError("Wrong managed app origin")
+        dest=headers.get("sec-fetch-dest")
+        if path=="":
+            if info.get("launched") or dest!="iframe" or headers.get("sec-fetch-site")!="same-origin":
+                raise PermissionError("Open a new session in Cove")
+            info["launched"]=True
+        elif (not info.get("launched") or dest in ("document","iframe","frame","object","embed")
+              or headers.get("origin","null")!="null"
+              or (path.startswith("api/") and headers.get("origin")!="null")):
+            raise PermissionError("Expected a sandboxed resource request")
+
     def asset(self,e,path):
         path=clean_relative_path(path or "index.html")
         allowed={".html": "text/html",".js":"text/javascript",".mjs":"text/javascript",".css":"text/css",".json":"application/json",".svg":"image/svg+xml",".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".gif":"image/gif",".ico":"image/x-icon",".woff":"font/woff",".woff2":"font/woff2",".ttf":"font/ttf"}
         p=e["release"]/"static"/path
         if p.suffix.lower() not in allowed or p.is_symlink() or not p.is_file() or p.stat().st_size>MAX_FILE_BYTES:raise FileNotFoundError("Managed asset not found")
-        return p.read_bytes(),allowed[p.suffix.lower()]
+        data=p.read_bytes()
+        if hashlib.sha256(data).digest()!=e.get("assets",{}).get(path):
+            raise PermissionError("Managed artifact changed")
+        return data,allowed[p.suffix.lower()]

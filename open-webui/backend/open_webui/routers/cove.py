@@ -735,6 +735,11 @@ class DeploymentDecision(ProjectMutation):
     requestId: str = Field(pattern=r'^[a-f0-9]{32}$')
 
 
+class DeploymentApproval(DeploymentDecision):
+    # Older clients and disabled workers grant operator review only.
+    managed: StrictBool = False
+
+
 def _owned_idle_code(orch, user, project_id):
     if getattr(user, 'role', None) != 'admin':
         raise HTTPException(403, 'Administrator approval required.')
@@ -752,7 +757,11 @@ async def set_host_diagnostics(project_id: str, body: HostDiagnosticsPreference,
     _owned_idle_code(orch, user, project_id)
     if body.enabled and not diagnostics_permitted():
         raise HTTPException(422, 'Host diagnostics unavailable on this installation.')
-    return {'chat': orch.store.update_project(user.id, project_id, {'hostDiagnosticsEnabled': body.enabled})}
+    project = orch.store.update_project(user.id, project_id, {'hostDiagnosticsEnabled': body.enabled})
+    manager = getattr(orch, '_managed_deployer', None)
+    if not body.enabled and manager and (manager.entries.get((user.id, project_id)) or {}).get('hostDiagnostics'):
+        await asyncio.to_thread(manager.stop, user.id, project_id)
+    return {'chat': project}
 
 
 @router.post('/projects/{project_id}/deployment/review', dependencies=[Depends(_project_mutation)])
@@ -768,18 +777,18 @@ async def review_deployment(project_id: str, body: ProjectMutation, user=Depends
 
 
 @router.post('/projects/{project_id}/deployment/approve', dependencies=[Depends(_project_mutation)])
-async def approve_deployment(project_id: str, body: DeploymentDecision,
+async def approve_deployment(project_id: str, body: DeploymentApproval,
                              user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
     try:
         record = await asyncio.to_thread(deployment_approve, orch.store, user.id, project_id, body.digest, body.requestId)
         manager = _managed_deployer(orch)
         managed = manager.status(user.id, project_id)
-        if managed_available():
+        if body.managed and managed_available():
             try:
                 managed = await manager.start(user, project_id, body.digest, body.requestId, _lookup_managed_admin)
-            except (OSError, ValueError, PermissionError) as exc:
-                managed = {'available': True, 'status': 'failed', 'message': str(exc)[:500]}
+            except (OSError, ValueError, PermissionError):
+                managed = {'available': True, 'status': 'failed', 'message': 'Could not start the managed worker. Check consent, capacity and approval.'}
         return {'review': record, 'managed': managed}
     except OSError:
         raise HTTPException(409, 'Unable to verify this saved checkpoint. Save and review again.') from None
@@ -804,7 +813,9 @@ async def cancel_deployment(project_id: str, body: DeploymentDecision,
 
 @router.get('/projects/{project_id}/deployment/status')
 async def managed_deployment_status(project_id: str, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
-    if not orch.store.get_project(user.id, project_id):
+    if getattr(user, 'role', None) != 'admin':
+        raise HTTPException(403, 'Administrator approval required.')
+    if (orch.store.get_project(user.id, project_id) or {}).get('mode') != 'code':
         raise HTTPException(404, 'Owned Code workspace not found.')
     return {'managed': _managed_deployer(orch).status(user.id, project_id)}
 
@@ -829,10 +840,11 @@ async def managed_deployment_session(project_id: str, body: ProjectMutation, req
     _owned_idle_code(orch, user, project_id)
     manager = _managed_deployer(orch)
     try:
-        token = manager.ticket(user.id, project_id)
-        app = manager.resolve(token)
-        if request.headers.get('origin') != app['origin']:
+        app = manager.entries.get((user.id, project_id))
+        if not app or request.headers.get('origin') != app.get('origin'):
             raise PermissionError('Use the configured private HTTPS origin.')
+        await asyncio.to_thread(manager.verify_entry, app, user)
+        token = manager.ticket(user.id, project_id)
         return {'url': f'/api/v1/cove/managed-app/{token}/', 'expiresIn': 600, 'sandbox': 'allow-scripts'}
     except PermissionError:
         raise HTTPException(403, 'Managed app session unavailable on this origin.') from None
@@ -864,9 +876,12 @@ async def managed_app_asset(ticket: str, request: Request, asset_path: str = '',
     try:
         app = manager.resolve(ticket)
         owner = await _lookup_managed_admin(app['owner'])
-        if getattr(owner, 'role', None) != 'admin':
-            manager.stop(app['owner'], app['projectId'])
+        if not manager.is_admin(owner, app['owner']):
+            await asyncio.to_thread(manager.stop, app['owner'], app['projectId'])
             raise PermissionError('Managed session revoked.')
+        # A launch is single-use. Subsequent subresources use its short-lived
+        # path only inside the sandbox; a restart goes through session issuance.
+        manager.authorize_resource(ticket, asset_path, request.headers)
         headers = _managed_headers(app['origin'], ticket)
         if asset_path == 'api/cove/host-diagnostics':
             if not app.get('hostDiagnostics') or not diagnostics_permitted():
@@ -887,9 +902,13 @@ async def managed_app_asset(ticket: str, request: Request, asset_path: str = '',
             rel = clean_relative_path(asset_path)
             if rel != asset_path:
                 raise ValueError('Invalid managed API path')
+            if not re.fullmatch(r'api/[A-Za-z0-9_./-]{1,240}', rel):
+                raise ValueError('Invalid managed API path')
             query = request.url.query
             if query and (len(query)>256 or not re.fullmatch(r'[A-Za-z0-9_=&%+.-]+',query)):
                 raise ValueError('Invalid managed API query')
+            if len(rel) + len(query) > 495:
+                raise ValueError('Managed query too long')
             data, status = await asyncio.to_thread(app['runtime'].get, '/' + rel + ('?' + query if query else ''))
             # Recheck after potentially long I/O.
             manager.resolve(ticket)

@@ -113,4 +113,62 @@ class ManagedWorkerTests(unittest.TestCase):
         for v in ("http://192.168.100.92","https://8.8.8.8","https://192.168.100.92/evil","https://192.168.100.92:8445\\n","https://user@192.168.100.92","https://0.0.0.0"):
             with self.subTest(v=v),self.assertRaises(ValueError):private_origin(v)
 
+
+    def test_unsafe_node_sources_and_unsupported_runtime(self):
+        with self.assertRaises(ValueError):
+            validate_recipe(self.w,dict(PLAN,runtime="node-web"))
+        d=self.w/"frontend";d.mkdir()
+        path=d/"package.json"
+        valid={"scripts":{"build":"vite build"},"devDependencies":{"vite":"5.4.21"}}
+        for pkg in [dict(valid,dependencies={"a":"file:../x"}),dict(valid,workspaces=["nested"]),
+                    dict(valid,overrides={"x":"git+ssh://invalid"}),dict(valid,scripts={"build":"vite build && echo"})]:
+            path.write_text(json.dumps(pkg))
+            with self.assertRaises(ValueError):validate_recipe(self.w,PLAN)
+        path.write_text('{"scripts":{},'+json.dumps(valid)[1:])
+        with self.assertRaises(ValueError):validate_recipe(self.w,PLAN)
+        path.write_text(json.dumps(valid))
+        (d/".npmrc").write_text("offline=false")
+        with self.assertRaises(ValueError):validate_recipe(self.w,PLAN)
+        (d/".npmrc").unlink()
+        lock=d/"package-lock.json"
+        row={"resolved":"https://registry.npmjs.org/vite/-/vite-5.4.21.tgz","integrity":"sha512-"+"A"*86+"=="}
+        for change in [{},{"integrity":""},{"link":True},{"resolved":"https://example.invalid/a.tgz"},{"resolved":"file:../x"}]:
+            lock.write_text(json.dumps({"lockfileVersion":3,"packages":{"node_modules/vite":{**row,**change}}}))
+            if change:
+                with self.assertRaises(ValueError):validate_recipe(self.w,PLAN)
+            else:validate_recipe(self.w,PLAN)
+
+    def test_invalid_artifact_envelopes(self):
+        z=self.p/"bad.zip"
+        for data in (b"plain",b"0"*128,b"PK\x05\x06"+b"\x00"*18):
+            z.write_bytes(data)
+            with self.assertRaises(ValueError):unpack_release(z,self.p/"malformed",self.snap)
+        for i,(name,mode) in enumerate([("static/app.js",0o120777),("static/.env",0o100600),
+                                       ("static/f",0o010600),("static/a:b",0o100600)]):
+            with zipfile.ZipFile(z,"w") as f:
+                for item in self.snap["files"]:
+                    f.writestr("source/"+item["name"],(self.w/item["name"]).read_bytes())
+                info=zipfile.ZipInfo(name)
+                info.external_attr=mode<<16
+                f.writestr(info,b"abc")
+            with self.assertRaises(ValueError):unpack_release(z,self.p/str(i),self.snap)
+
+    def test_token_scope_expiry_and_forged_origins(self):
+        m=ManagedDeployer(self.store)
+        e={"owner":"owner","projectId":self.pid,"requestId":self.r["requestId"],"digest":self.r["digest"],
+           "status":"published","expires":time.monotonic()+5000,"origin":"https://10.0.0.1"}
+        m.entries[("owner",self.pid)]=e
+        token=m.ticket("owner",self.pid)
+        launch={"host":"10.0.0.1","sec-fetch-dest":"iframe","sec-fetch-site":"same-origin"}
+        for headers in [dict(launch,host="10.0.0.2"),{**launch,"sec-fetch-dest":"document"},{**launch,"sec-fetch-site":"cross-site"}]:
+            with self.assertRaises(PermissionError):m.authorize_resource(token,"",headers)
+        m.authorize_resource(token,"",launch)
+        with self.assertRaises(PermissionError):m.authorize_resource(token,"",launch)
+        with self.assertRaises(PermissionError):m.authorize_resource(token,"api/x",{"host":"10.0.0.1"})
+        with patch("time.monotonic",return_value=time.monotonic()+601):
+            with self.assertRaises(PermissionError):m.resolve(token)
+        (self.w/"changed").write_text("drift")
+        with self.assertRaises(PermissionError):m.verify_entry(e,self.admin)
+        with self.assertRaises(PermissionError):m.resolve(token)
+
 if __name__=="__main__":unittest.main()

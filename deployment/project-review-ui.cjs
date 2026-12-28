@@ -3,6 +3,16 @@ const assert=require('node:assert/strict'),fs=require('fs'),path=require('path')
 let base='https://192.168.100.92:8445'
 const local=process.env.COVE_LOOPBACK==='1'
 const site=path.resolve(process.env.COVE_STATIC || 'qa-private/project-ui')
+const managed=process.env.COVE_MANAGED_FIXTURE ? JSON.parse(fs.readFileSync(process.env.COVE_MANAGED_FIXTURE,'utf8')) : null
+const appPrefix='/api/v1/cove/managed-app/'
+function resource(url){
+ const token=url.split('/')[5]
+ const item=managed[url.slice(appPrefix.length+44)]
+ assert(item,'Unexpected managed asset')
+ const headers={...item.headers}
+ headers['content-security-policy']=headers['content-security-policy'].replaceAll('https://192.168.100.92:8445',base).replaceAll('x'.repeat(43),token)
+ return {headers,body:Buffer.from(item.body,'base64')}
+}
 async function main(){
  fs.mkdirSync('qa-private',{recursive:true})
  const browser=await chromium.launch({channel:process.env.COVE_BROWSER || 'msedge',chromiumSandbox:true})
@@ -12,14 +22,23 @@ async function main(){
  if(server){
   server.on('request',async(req,res)=>{
    try{
+    if(managed && req.method==='GET' && req.url.startsWith(appPrefix) && req.headers.host===new URL(base).host){
+      const url=new URL(req.url,base).pathname
+      if(url.endsWith('/')){
+       assert.equal(req.headers['sec-fetch-dest'],'iframe')
+       assert.equal(req.headers['sec-fetch-site'],'same-origin')
+      }else assert.equal(req.headers.origin,'null')
+      const {headers,body}=resource(url)
+      res.writeHead(200,headers);res.end(body);return
+    }
     if(req.headers.origin!==base || req.headers.host!==new URL(base).host ||
-      !/^\/api\/v1\/cove\/projects\/fixture_code\/(host-diagnostics|deployment\/(approve|cancel|review))$/.test(req.url) ||
+      !/^\/api\/v1\/cove\/projects\/fixture_code\/(host-diagnostics|deployment\/(approve|cancel|review|session))$/.test(req.url) ||
       !['PUT','POST'].includes(req.method) || !handler)throw Error('invalid request')
     let body=''
     for await(const chunk of req){body+=chunk;if(body.length>2048)throw Error('too long')}
     const out=handler(req.url,req.method,JSON.parse(body),req.headers)
     res.writeHead(out.status||200,{'Content-Type':'application/json'});res.end(JSON.stringify(out.json))
-   }catch{res.writeHead(403);res.end()}
+   }catch(e){console.error(e.message);res.writeHead(403);res.end()}
   })
   await new Promise((ok,fail)=>server.once('error',fail).listen(0,'127.0.0.1',ok))
   base='http://127.0.0.1:'+server.address().port
@@ -31,7 +50,9 @@ async function main(){
  const chat={id:pid,mode:'code',title:'Fixture Pulse',engine:'codex',profile:model,hostDiagnosticsEnabled:false,files:[],messages:[],checkpoints:[{rev:'abcd1234'}]};
  const record={projectId:pid,digest:'b'.repeat(64),requestId:'c'.repeat(32),revision:'abcd1234',fileCount:2,bytes:1234,plan,
   files:['cove-deploy.json','main.py'].map(name=>({name,size:617,sha256:'e'.repeat(64)}))};
- let reject=false;
+ let reject=false, sessions=0
+ const worker={status:'idle',available:!!managed}
+ const response=()=>({json:{review:chat.deploymentReview,managed:worker}})
  const p=await browser.newPage({viewport:{width,height:width>600?870:820},colorScheme:tone,serviceWorkers:'block'})
  p.setDefaultTimeout(7000)
  p.on('pageerror',e=>{errors.push(e.message);console.log(e.message.slice(0,120))})
@@ -50,15 +71,20 @@ async function main(){
     return ({json:{chat}})
    }
    assert.equal(method,'POST')
+   if(action==='session'){
+    assert.equal(worker.status,'published');assert.deepEqual(data,{})
+    return {json:{url:appPrefix+(++sessions===1?'x':'y').repeat(43)+'/',expiresIn:600,sandbox:'allow-scripts'}}
+   }
    if(action==='review'){
     assert.deepEqual(data,{})
     if(!chat.deploymentReview || chat.deploymentReview.status==='cancelled')chat.deploymentReview={...record,status:'pending-review'}
    }else{
-    assert.deepEqual(data,{requestId:record.requestId,digest:record.digest})
+    assert.deepEqual(data,{requestId:record.requestId,digest:record.digest,...(managed&&action==='approve'?{managed:true}:{})})
     if(reject)return ({status:422,json:{detail:'Project changed. Review again.'}})
+    if(managed) Object.assign(worker,{status:action==='approve'?'published':'stopped',requestId:record.requestId,health:200})
     chat.deploymentReview.status=action==='approve'?'approved-awaiting-deployer':'cancelled'
    }
-   return ({json:{review:chat.deploymentReview}})
+   return response()
  }
  handler=mutate
  await p.route('**/*',async r=>{
@@ -67,6 +93,7 @@ async function main(){
   if(u.origin===base&&u.pathname.endsWith('.js'))loaded.add(u.pathname)
   if(u.origin!==base)return r.abort()
   const url=u.pathname
+  if(managed && url.startsWith(appPrefix))return local?r.continue():r.fulfill(resource(url))
   if(url.includes('/profile/image')||url.includes('/profile/image.png'))return r.fulfill({path:path.join(site,'user.png')})
   if(!url.startsWith('/api/v1/cove/')){
     if(!url.startsWith('/api/')){
@@ -82,6 +109,7 @@ async function main(){
   if(key==='chats')return r.fulfill({json:{chats:[chat]}})
   if(key==='build')return r.fulfill({json:{chat,chats:[chat]}})
   if(key==='routing')return r.fulfill({json:{freeOnly:true,models:[],combos:[],providers:[]}})
+  if(key==='projects/'+pid+'/deployment/status')return r.fulfill({json:{managed:worker}})
   if(key.startsWith('projects/'+pid+'/')){
    if(local)return r.continue()
    const req=r.request()
@@ -107,6 +135,30 @@ async function main(){
   await btn('Turn off host diagnostics').click();await btn('Allow host diagnostics').waitFor()
   await review.click();await dialog.waitFor()
   assert.equal(await dialog.locator('b').count(),0)
+  if(managed){
+   confirm(true);await btn('Approve & deploy').click()
+   const open=btn('Open managed app');await open.waitFor()
+   assert.equal(await open.count(),1)
+   await open.click()
+   const view=p.getByRole('dialog',{name:'Private preview'})
+   const frame=view.frameLocator('iframe')
+   for(const token of ['x','y']){
+     await view.locator('iframe[src*="'+token.repeat(43)+'"]').waitFor()
+     await frame.getByText('QA verified 7',{exact:true}).waitFor()
+     assert.equal(await frame.locator('main').evaluate(()=>{
+       if(window.origin!=='null')return false
+       try{void parent.document;return false}catch{}
+       try{void localStorage;return false}catch{}
+       return true
+     }),true)
+     if(token==='x'){await shot('managed');await view.getByRole('button',{name:'Restart'}).click()}
+   }
+   assert.equal(sessions,2)
+   await view.getByRole('button',{name:'Close'}).click()
+   await review.click();await btn('Cancel request').click()
+   await dialog.getByText(/Deployment request cancelled/).waitFor()
+   assert.deepEqual(ops,['host-diagnostics','host-diagnostics','review','approve','session','session','review','cancel'])
+  }else{
   assert.equal(await btn('Approve handoff').count(),1)
   assert(await dialog.evaluate(d=>d.matches(':modal')&&d.scrollWidth<=d.clientWidth+1))
   await btn('Approve handoff').scrollIntoViewIfNeeded()
@@ -135,6 +187,7 @@ async function main(){
   chat.busy=true;await load();await review.waitFor()
   assert(await review.isDisabled());assert(await btn('Allow host diagnostics').isDisabled())
   assert.deepEqual(ops,['host-diagnostics','host-diagnostics','review','approve','review','cancel','review','approve'])
+  }
  }
  assert.deepEqual(errors,[])
  console.log('PASS',width,tone,role,[...loaded].filter(x=>x.includes('/entry/app.')))
