@@ -41,7 +41,17 @@ AGENT_HINT = (
     "permissions. If deployment is not requested, do not create this file. Tell the user "
     "to review the prepared deployment in Cove; do not claim host deployment succeeded. "
     "Only the authenticated administrator may approve, then a trusted host deployer "
-    "must independently validate and publish. Existing workspace command isolation remains."
+    "must independently validate and publish. Where the managed worker is enabled, it uses "
+    "fixed isolated recipes rather than executing build/start proposals. For the managed FastAPI recipe "
+    "use root requirements.txt, backend/main.py exporting app, backend/tests, and optional frontend/package.json "
+    "with Vite build producing frontend/dist/index.html. Make frontend API URLs relative (./api/overview), "
+    "not host-absolute, so the private capability path works. Generate valid JSON using a JSON serializer "
+    "and run python -m json.tool cove-deploy.json before claiming ready. Host diagnostics for published apps "
+     "are available only with hostDiagnostics true and active administrator consent via relative "
+    "./api/cove/host-diagnostics; use that fixed read-only snapshot and never claim isolated psutil readings "
+    "are host metrics. Static uses root index.html "
+    "or Vite frontend. Managed dependencies install offline from operator-approved caches, so cache misses "
+    "are reported honestly. Existing workspace command isolation remains."
 )
 
 

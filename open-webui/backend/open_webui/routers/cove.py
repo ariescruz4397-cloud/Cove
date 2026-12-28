@@ -12,6 +12,8 @@ import asyncio
 import hashlib
 import secrets
 import time
+import re
+import json
 from typing import Any
 from urllib.parse import quote
 
@@ -24,9 +26,10 @@ from open_webui.cove.config import COVE_ENGINES, ENGINE_LABELS, cove_data_root, 
 from open_webui.cove.paths import clean_relative_path, confined_path
 from open_webui.cove.service import CoveOrchestrator, CoveServiceError, static_preview_check
 from open_webui.cove.store import CoveWorkspaceStore
-from open_webui.cove.host_diagnostics import permitted as diagnostics_permitted, requested as diagnostics_requested
+from open_webui.cove.host_diagnostics import permitted as diagnostics_permitted, requested as diagnostics_requested, collect as collect_host_diagnostics
 from open_webui.cove.deploy_requests import review as deployment_review, approve as deployment_approve, cancel as deployment_cancel
 from open_webui.utils.auth import get_admin_user, get_verified_user
+from open_webui.cove.managed_deployment import ManagedDeployer, available as managed_available
 
 def _no_store(response: Response) -> None:
     response.headers['Cache-Control'] = 'no-store'
@@ -705,6 +708,20 @@ def _project_mutation(request: Request):
         raise HTTPException(403, 'Use the signed-in Cove workspace on this origin.')
 
 
+async def _lookup_managed_admin(owner_id):
+    from open_webui.models.users import Users
+    return await Users.get_user_by_id(owner_id)
+
+
+def _managed_deployer(orch):
+    # Construct only once on this application event loop; no background task until approval.
+    manager = getattr(orch, '_managed_deployer', None)
+    if manager is None:
+        manager = ManagedDeployer(orch.store)
+        orch._managed_deployer = manager
+    return manager
+
+
 class ProjectMutation(BaseModel):
     model_config = {'extra': 'forbid'}
 
@@ -742,7 +759,8 @@ async def set_host_diagnostics(project_id: str, body: HostDiagnosticsPreference,
 async def review_deployment(project_id: str, body: ProjectMutation, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
     try:
-        return {'review': await asyncio.to_thread(deployment_review, orch.store, user.id, project_id)}
+        record = await asyncio.to_thread(deployment_review, orch.store, user.id, project_id)
+        return {'review': record, 'managed': _managed_deployer(orch).status(user.id, project_id)}
     except OSError:
         raise HTTPException(409, 'Unable to verify this saved checkpoint. Save and review again.') from None
     except Exception as exc:
@@ -754,7 +772,15 @@ async def approve_deployment(project_id: str, body: DeploymentDecision,
                              user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
     try:
-        return {'review': await asyncio.to_thread(deployment_approve, orch.store, user.id, project_id, body.digest, body.requestId)}
+        record = await asyncio.to_thread(deployment_approve, orch.store, user.id, project_id, body.digest, body.requestId)
+        manager = _managed_deployer(orch)
+        managed = manager.status(user.id, project_id)
+        if managed_available():
+            try:
+                managed = await manager.start(user, project_id, body.digest, body.requestId, _lookup_managed_admin)
+            except (OSError, ValueError, PermissionError) as exc:
+                managed = {'available': True, 'status': 'failed', 'message': str(exc)[:500]}
+        return {'review': record, 'managed': managed}
     except OSError:
         raise HTTPException(409, 'Unable to verify this saved checkpoint. Save and review again.') from None
     except Exception as exc:
@@ -766,11 +792,117 @@ async def cancel_deployment(project_id: str, body: DeploymentDecision,
                             user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
     _owned_idle_code(orch, user, project_id)
     try:
-        return {'review': deployment_cancel(orch.store, user.id, project_id, body.digest, body.requestId)}
+        record = deployment_cancel(orch.store, user.id, project_id, body.digest, body.requestId)
+        manager = _managed_deployer(orch)
+        await asyncio.to_thread(manager.stop, user.id, project_id)
+        return {'review': record, 'managed': manager.status(user.id, project_id)}
     except OSError:
         raise HTTPException(409, 'Unable to verify this saved checkpoint. Save and review again.') from None
     except Exception as exc:
         _raise(exc)
+
+
+@router.get('/projects/{project_id}/deployment/status')
+async def managed_deployment_status(project_id: str, user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    if not orch.store.get_project(user.id, project_id):
+        raise HTTPException(404, 'Owned Code workspace not found.')
+    return {'managed': _managed_deployer(orch).status(user.id, project_id)}
+
+
+@router.post('/projects/{project_id}/deployment/start', dependencies=[Depends(_project_mutation)])
+async def managed_deployment_start(project_id: str, body: DeploymentDecision,
+                                   user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    _owned_idle_code(orch, user, project_id)
+    try:
+        return {'managed': await _managed_deployer(orch).start(user, project_id, body.digest, body.requestId, _lookup_managed_admin)}
+    except PermissionError:
+        raise HTTPException(403, 'Current administrator approval required.') from None
+    except OSError:
+        raise HTTPException(409, 'Managed deployment worker unavailable.') from None
+    except ValueError as e:
+        _raise(e)
+
+
+@router.post('/projects/{project_id}/deployment/session', dependencies=[Depends(_project_mutation)])
+async def managed_deployment_session(project_id: str, body: ProjectMutation, request: Request,
+                                     user=Depends(get_admin_user), orch=Depends(get_cove_orchestrator)):
+    _owned_idle_code(orch, user, project_id)
+    manager = _managed_deployer(orch)
+    try:
+        token = manager.ticket(user.id, project_id)
+        app = manager.resolve(token)
+        if request.headers.get('origin') != app['origin']:
+            raise PermissionError('Use the configured private HTTPS origin.')
+        return {'url': f'/api/v1/cove/managed-app/{token}/', 'expiresIn': 600, 'sandbox': 'allow-scripts'}
+    except PermissionError:
+        raise HTTPException(403, 'Managed app session unavailable on this origin.') from None
+    except ValueError as e:
+        _raise(e)
+
+
+def _managed_headers(origin: str, token: str):
+    # A capability is scoped to this app path. CSP sandbox prevents project HTML
+    # from becoming a same-origin Cove principal, even in a top-level browser tab.
+    prefix = f'{origin}/api/v1/cove/managed-app/{token}/'
+    return {
+        'Content-Security-Policy': f"sandbox allow-scripts; default-src 'none'; script-src {prefix} 'unsafe-inline'; "
+          f"style-src {prefix} 'unsafe-inline'; img-src {prefix} data: blob:; font-src {prefix} data:; "
+          f"connect-src {prefix}; base-uri 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'self'",
+        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
+        'Access-Control-Allow-Origin': 'null', 'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+    }
+
+
+@router.get('/managed-app/{ticket}/{asset_path:path}')
+async def managed_app_asset(ticket: str, request: Request, asset_path: str = '', orch=Depends(get_cove_orchestrator)):
+    # One short-lived bearer capability issued only after authenticated admin
+    # sign-in. Never forward Cove credentials, headers or cookies to the app.
+    if not re.fullmatch(r'[A-Za-z0-9_-]{43}', ticket):
+        raise HTTPException(401, 'Invalid or expired app session.')
+    manager = _managed_deployer(orch)
+    try:
+        app = manager.resolve(ticket)
+        owner = await _lookup_managed_admin(app['owner'])
+        if getattr(owner, 'role', None) != 'admin':
+            manager.stop(app['owner'], app['projectId'])
+            raise PermissionError('Managed session revoked.')
+        headers = _managed_headers(app['origin'], ticket)
+        if asset_path == 'api/cove/host-diagnostics':
+            if not app.get('hostDiagnostics') or not diagnostics_permitted():
+                raise PermissionError('Host metrics not approved.')
+            async with app['diagnostics_lock']:
+                now = time.monotonic()
+                cached = app.get('diagnostics_cache')
+                if not cached or now-cached[0]>15:
+                    readings = await collect_host_diagnostics(lambda: not manager.valid(app))
+                    app['diagnostics_cache'] = (now, readings)
+                else:
+                    readings = cached[1]
+                manager.resolve(ticket)
+                return Response(json.dumps(readings), media_type='application/json', headers=headers)
+        if asset_path.startswith('api/'):
+            if not app.get('runtime'):
+                raise FileNotFoundError('Managed API not available for this runtime.')
+            rel = clean_relative_path(asset_path)
+            if rel != asset_path:
+                raise ValueError('Invalid managed API path')
+            query = request.url.query
+            if query and (len(query)>256 or not re.fullmatch(r'[A-Za-z0-9_=&%+.-]+',query)):
+                raise ValueError('Invalid managed API query')
+            data, status = await asyncio.to_thread(app['runtime'].get, '/' + rel + ('?' + query if query else ''))
+            # Recheck after potentially long I/O.
+            manager.resolve(ticket)
+            return Response(data, status_code=status, media_type='application/json', headers=headers)
+        data, mime = await asyncio.to_thread(manager.asset, app, asset_path)
+        manager.resolve(ticket)
+        return Response(data, media_type=mime, headers=headers)
+    except PermissionError:
+        raise HTTPException(401, 'Invalid, expired or revoked app session.') from None
+    except FileNotFoundError:
+        raise HTTPException(404, 'Managed asset not found.') from None
+    except (OSError, ValueError):
+        raise HTTPException(502, 'Managed app unavailable or invalid response.') from None
 
 
 @router.get('/projects/file')
