@@ -70,11 +70,14 @@ def build(config):
     deps = WORK / "deps"; deps.mkdir()
     static = WORK / "static"; static.mkdir()
     runtime = config["runtime"]
-    env = dict(os.environ, HOME="/work/home", TMPDIR="/tmp", PYTHONDONTWRITEBYTECODE="1",
+    env = dict(os.environ, HOME="/work/home", TMPDIR="/work/tmp", PYTHONDONTWRITEBYTECODE="1",
                PYTHONPATH="/work/deps:/work/src", PIP_NO_INDEX="1", PIP_DISABLE_PIP_VERSION_CHECK="1",
                NPM_CONFIG_OFFLINE="true", NPM_CONFIG_IGNORE_SCRIPTS="true", NPM_CONFIG_AUDIT="false",
                NPM_CONFIG_FUND="false", DATABASE_URL="sqlite:////work/test.db")
     P(env["HOME"]).mkdir()
+    # pip stages target installs in TMPDIR. Keep it inside the existing bounded
+    # /work tmpfs: the separate 64 MiB /tmp is too small for larger wheel sets.
+    P(env["TMPDIR"]).mkdir()
     if runtime == "python-fastapi":
         req = config["requirements"]
         # Every argv item was checked again by trusted launcher. No project flags, URLs, or shell.

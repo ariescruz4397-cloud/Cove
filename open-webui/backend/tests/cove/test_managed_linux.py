@@ -34,6 +34,8 @@ def test_isolated():
     assert not Path('/run/user').exists()
     assert not Path('/var/lib').exists()
     assert 'COVE_QA_CANARY' not in os.environ
+    assert os.environ.get('TMPDIR') == '/work/tmp'
+    assert Path('/work/tmp').is_dir()
     assert os.statvfs('/input').f_flag & os.ST_RDONLY
     assert os.statvfs('/tools').f_flag & os.ST_RDONLY
     assert os.statvfs('/deps/wheels').f_flag & os.ST_RDONLY
@@ -62,7 +64,7 @@ def fixture(store, owner, *, runtime='python-fastapi', host=False, test=TEST, ap
     if vite:
         (w/'frontend').mkdir()
         (w/'frontend/package.json').write_text(json.dumps(dict(name='fixture',private=True,
-            scripts={'build':'vite build','postinstall':'exit 79'},devDependencies={'vite':'5.4.21'})))
+            scripts={'build':'vite build','postinstall':'exit 79'},devDependencies={'vite':os.getenv('COVE_QA_VITE_VERSION','5.4.21')})))
         if lock:
             (w/'frontend/package-lock.json').write_bytes(Path(lock).read_bytes())
         (w/'frontend/index.html').write_text(HTML)
@@ -124,6 +126,31 @@ class ManagedLinux(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(e['task'],15)
         self.assertFalse(e['runtime'].alive())
         self.assertFalse(group.exists() and (group/'cgroup.procs').read_text().strip())
+    @unittest.skipUnless(os.getenv("COVE_QA_PINNED_SEED"), "requires audited project stack seed")
+    async def test_full_pinned_stack(self):
+        # This fixture emulates a larger approved dependency set, not a real user project.
+        seed=Path(os.environ["COVE_QA_PINNED_SEED"])
+        pid=fixture(self.store,'qa',vite=True,
+            req='fastapi\nuvicorn[standard]\nsqlmodel\npsutil\nhttpx\npydantic\nstarlette\n',
+            test=TEST+'\nfrom sqlmodel import SQLModel\nimport psutil\n\ndef test_stack_imports(): assert psutil.Process().pid > 0 and SQLModel is not None\n')
+        f=self.store.workspace_dir('qa',pid)/'frontend'
+        pkg=json.loads((seed/'package.json').read_text());pkg['scripts']={'build':'vite build'}
+        (f/'package.json').write_text(json.dumps(pkg))
+        (f/'package-lock.json').write_bytes((seed/'package-lock.json').read_bytes())
+        (f/'index.html').write_text('<div id="root"></div><script type="module" src="./main.tsx"></script>')
+        (f/'vite.config.js').write_text("import react from '@vitejs/plugin-react'; export default {plugins:[react()]};")
+        (f/'main.tsx').write_text("import React from 'react';import {createRoot} from 'react-dom/client';import axios from 'axios';import {LineChart,Line} from 'recharts';axios.get('./api/overview').then(({data})=>createRoot(document.getElementById('root')!).render(<><h1>{data.label}</h1><LineChart width={100} height={80} data={[{value:data.count}]}><Line dataKey='value'/></LineChart></>));")
+        self.store.save_checkpoint('qa',pid)
+        rec=review(self.store,'qa',pid);args=(pid,rec['digest'],rec['requestId']);approve(self.store,'qa',*args)
+        async def lookup(uid):return self.user
+        await self.m.start(self.user,*args,lookup)
+        e=self.m.entries[('qa',pid)]
+        self.assertEqual(await self.finish(e),'published',e['message']);self.assertEqual(e['health'],200)
+        raw,status=await asyncio.to_thread(e['runtime'].get,'/api/overview')
+        self.assertEqual((json.loads(raw)['count'],status),(7,200))
+        self.assertIn(b'./assets/',self.m.asset(e,'index.html')[0]);cancel(self.store,'qa',*args)
+        await asyncio.wait_for(e['task'],15);self.assertFalse(e['runtime'].alive())
+
     async def test_failures_never_publish(self):
         for expected,opts in [
             ('install Python packages',dict(req='fastapi==0.0.1\nuvicorn')),
